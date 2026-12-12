@@ -5,7 +5,7 @@
 	<meta charset="UTF-8">
 
 	<meta http-equiv="Content-Security-Policy"
-		content="default-src 'none'; script-src 'sha256-gEAyFzmkyqMoTTnN+3KReFUYoHsK4RAJEb+6eiul+UY=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
+		content="default-src 'none'; script-src 'sha256-zF/4Petz5KOqNoKwzhNOcYCVksE1kUEQm7q3y14NaE0=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
 
 	<!-- Disable pinch zooming -->
 	<meta name="viewport"
@@ -35,8 +35,21 @@
 		const onElectron = searchParams.get('platform') === 'electron';
 		const disableServiceWorker = searchParams.has('disableServiceWorker');
 		const expectedWorkerVersion = parseInt(searchParams.get('swVersion'));
-		/** @type {MessageChannel | undefined} */
-		let outerIframeMessageChannel;
+
+		/**
+		 * @param {string} name
+		 * @param {Record<string, string>} [options]
+		 */
+		const perfMark = (name, options = {}) => {
+			performance.mark(`webview/index.html/${name}`, {
+				detail: {
+					id: ID,
+					...options
+				}
+			});
+		}
+
+		perfMark('scriptStart');
 
 		/**
 		 * Use polling to track focus of main webview and iframes within the webview
@@ -84,10 +97,24 @@
 		}
 
 		const vscodePostMessageFuncName = '__vscode_post_message__';
+		// Capture before loading content, which can replace the shell's messaging and call primitives.
+		// Extracted cross-origin postMessage no-ops unless this is the parent. Do not use Window.prototype.postMessage.
+		const nativeCall = Function.prototype.call;
+		const invoke = Function.prototype.bind.call(nativeCall, nativeCall);
+		const sendToParent = window.parent.postMessage;
+		const nativePortPostMessage = MessagePort.prototype.postMessage;
+
+		function createKeyEventToken() {
+			const bytes = new Uint8Array(16);
+			crypto.getRandomValues(bytes);
+			return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+		}
+		const keyEventToken = createKeyEventToken();
 
 		const defaultStyles = document.createElement('style');
 		defaultStyles.id = '_defaultStyles';
 		defaultStyles.textContent = `
+		@layer vscode-default {
 			html {
 				scrollbar-color: var(--vscode-scrollbarSlider-background) var(--vscode-editor-background);
 			}
@@ -108,8 +135,13 @@
 				max-height: 100%;
 			}
 
-			a, a code {
+			a {
 				color: var(--vscode-textLink-foreground);
+			}
+
+			a code {
+				color: var(--vscode-textPreformat-foreground);
+				text-decoration: underline;
 			}
 
 			p > a {
@@ -137,6 +169,7 @@
 			}
 
 			pre code {
+				background-color: transparent;
 				padding: 0;
 			}
 
@@ -178,10 +211,13 @@
 			}
 			::highlight(find-highlight) {
 				background-color: var(--vscode-editor-findMatchHighlightBackground);
+				color: var(--vscode-editor-findMatchHighlightForeground);
 			}
 			::highlight(current-find-highlight) {
 				background-color: var(--vscode-editor-findMatchBackground);
-			}`;
+				color: var(--vscode-editor-findMatchForeground);
+			}
+		}`;
 
 		/**
 		 * @param {boolean} allowMultipleAPIAcquire
@@ -221,9 +257,9 @@
 							});
 						};
 					})();
-					delete window.parent;
-					delete window.top;
-					delete window.frameElement;
+					window.parent = window;
+					window.top = window;
+					window.frameElement = null;
 				`;
 		}
 
@@ -237,66 +273,31 @@
 				return reject(new Error('Service Workers are not enabled. Webviews will not work. Try disabling private/incognito mode.'));
 			}
 
-			const swPath = encodeURI(`service-worker.js?v=${expectedWorkerVersion}&vscode-resource-base-authority=${searchParams.get('vscode-resource-base-authority')}&remoteAuthority=${searchParams.get('remoteAuthority') ?? ''}`);
-			navigator.serviceWorker.register(swPath, { type: 'module' })
+			const swPath = encodeURI(`service-worker.js?v=${expectedWorkerVersion}&vscode-resource-base-authority=${searchParams.get('vscode-resource-base-authority')}&remoteAuthority=${searchParams.get('remoteAuthority') ?? ''}&platform=${searchParams.get('platform')}`);
+			navigator.serviceWorker.register(swPath, { type: 'module', updateViaCache: 'none' })
 				.then(async registration => {
-					/**
-					 * @param {MessageEvent} event
-					 */
-					const versionHandler = async (event) => {
-						if (event.data.channel !== 'version') {
-							return;
-						}
-
-						navigator.serviceWorker.removeEventListener('message', versionHandler);
-						if (event.data.version === expectedWorkerVersion) {
-							return resolve();
-						} else {
-							console.log(`Found unexpected service worker version. Found: ${event.data.version}. Expected: ${expectedWorkerVersion}`);
-							console.log(`Attempting to reload service worker`);
-
-							// If we have the wrong version, try once (and only once) to unregister and re-register
-							// Note that `.update` doesn't seem to work desktop electron at the moment so we use
-							// `unregister` and `register` here.
-							return registration.unregister()
-								.then(() => navigator.serviceWorker.register(swPath))
-								.finally(() => { resolve(); });
-						}
-					};
-					navigator.serviceWorker.addEventListener('message', versionHandler);
-
-					const postVersionMessage = (/** @type {ServiceWorker} */ controller) => {
-						outerIframeMessageChannel = new MessageChannel();
-						controller.postMessage({ channel: 'version' }, [outerIframeMessageChannel.port2]);
-					};
-
-					// At this point, either the service worker is ready and
-					// became our controller, or we need to wait for it.
-					// Note that navigator.serviceWorker.controller could be a
-					// controller from a previously loaded service worker.
-					const currentController = navigator.serviceWorker.controller;
-					if (currentController?.scriptURL.endsWith(swPath)) {
-						// service worker already loaded & ready to receive messages
-						postVersionMessage(currentController);
-					} else {
-						if (currentController) {
-							console.log(`Found unexpected service worker controller. Found: ${currentController.scriptURL}. Expected: ${swPath}. Waiting for controllerchange.`);
-						} else {
-							console.log(`No service worker controller found. Waiting for controllerchange.`);
-						}
-
-						// Either there's no controlling service worker, or it's an old one.
-						// Wait for it to change before posting the message
-						const onControllerChange = () => {
-							navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
-							if (navigator.serviceWorker.controller) {
-								postVersionMessage(navigator.serviceWorker.controller);
-							} else {
-								return reject(new Error('No controller found.'));
-							}
-						};
-						navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+					if (navigator.serviceWorker.controller) {
+						// A previous SW is already controlling. Force an update
+						// check so we don't serve stale resources after a VS Code
+						// update. register() resolves before the update check
+						// completes, so we must call update() explicitly to wait
+						// for the download + byte-comparison to finish.
+						registration = await registration.update();
 					}
+
+					// If a new worker was found, wait for it to take control via skipWaiting() + clients.claim() in the SW.
+					if (
+						// New worker
+						registration.installing || registration.waiting
+						// First ever load
+						|| !navigator.serviceWorker.controller
+					) {
+						await new Promise(r => {
+							navigator.serviceWorker.addEventListener('controllerchange', r, { once: true });
+						});
+					}
+
+					return resolve();
 				}).catch(error => {
 					if (!onElectron && error instanceof Error && error.message.includes('user denied permission')) {
 						return reject(new Error(`Could not register service worker. Please make sure third party cookies are enabled: ${error}`));
@@ -330,7 +331,7 @@
 			}
 
 			postMessage(channel, data, transfer) {
-				this.channel.port1.postMessage({ channel, data }, transfer);
+				invoke(nativePortPostMessage, this.channel.port1, { channel, data }, transfer);
 			}
 
 			onMessage(channel, handler) {
@@ -344,7 +345,8 @@
 
 			async signalReady() {
 				const start = (/** @type {string} */ parentOrigin) => {
-					window.parent.postMessage({ target: ID, channel: 'webview-ready', data: {} }, parentOrigin, [this.channel.port2]);
+					perfMark('signalingReady');
+					invoke(sendToParent, window.parent, { target: ID, channel: 'webview-ready', data: { keyEventToken, mountId: searchParams.get('mountId') } }, parentOrigin, [this.channel.port2]);
 				};
 
 				const parentOrigin = searchParams.get('parentOrigin');
@@ -467,11 +469,21 @@
 
 		if (!disableServiceWorker) {
 			hostMessaging.onMessage('did-load-resource', (_event, data) => {
-				assertIsDefined(navigator.serviceWorker.controller).postMessage({ channel: 'did-load-resource', data }, data.data?.buffer ? [data.data.buffer] : []);
+				const transfer = data.stream ? [data.stream] : [];
+				assertIsDefined(navigator.serviceWorker.controller).postMessage({ channel: 'did-load-resource', data }, transfer);
 			});
 
-			hostMessaging.onMessage('did-load-localhost', (_event, data) => {
-				assertIsDefined(navigator.serviceWorker.controller).postMessage({ channel: 'did-load-localhost', data });
+			for (const channel of [
+				'did-load-resource-end',
+				'did-load-localhost',
+			]) {
+				hostMessaging.onMessage(channel, (_event, data) => {
+					assertIsDefined(navigator.serviceWorker.controller).postMessage({ channel, data });
+				});
+			}
+
+			hostMessaging.onMessage('did-load-resource-chunk', (_event, data) => {
+				assertIsDefined(navigator.serviceWorker.controller).postMessage({ channel: 'did-load-resource-chunk', data }, data.data?.buffer ? [data.data.buffer] : []);
 			});
 
 			navigator.serviceWorker.addEventListener('message', event => {
@@ -542,7 +554,7 @@
 		 * @param {MouseEvent} event
 		 */
 		const handleInnerClick = (event) => {
-			if (!event?.view?.document) {
+			if (!event.isTrusted || !event?.view?.document) {
 				return;
 			}
 
@@ -615,22 +627,22 @@
 				e.preventDefault();
 			}
 
-			hostMessaging.postMessage('did-keydown', {
-				key: e.key,
-				keyCode: e.keyCode,
-				code: e.code,
-				shiftKey: e.shiftKey,
-				altKey: e.altKey,
-				ctrlKey: e.ctrlKey,
-				metaKey: e.metaKey,
-				repeat: e.repeat
-			});
+			forwardKeyEvent('did-keydown', e);
 		};
 		/**
 		 * @param {KeyboardEvent} e
 		 */
 		const handleInnerKeyup = (e) => {
-			hostMessaging.postMessage('did-keyup', {
+			forwardKeyEvent('did-keyup', e);
+		};
+
+		/**
+		 * @param {'did-keydown' | 'did-keyup'} channel
+		 * @param {KeyboardEvent} e
+		 */
+		function forwardKeyEvent(channel, e) {
+			/** @type {import('../webviewMessages').KeyEvent} */
+			const data = {
 				key: e.key,
 				keyCode: e.keyCode,
 				code: e.code,
@@ -638,9 +650,12 @@
 				altKey: e.altKey,
 				ctrlKey: e.ctrlKey,
 				metaKey: e.metaKey,
-				repeat: e.repeat
-			});
-		};
+				repeat: e.repeat,
+				isTrusted: e.isTrusted,
+				keyEventToken
+			};
+			hostMessaging.postMessage(channel, data);
+		}
 
 		/**
 		 * @param {KeyboardEvent} e
@@ -731,6 +746,40 @@
 			// 116: keyCode of "F5"
 			return e.keyCode === 116;
 		}
+
+		// #region Mouse activity forwarding
+		const handleMouseMove = (() => {
+			/** @type {{ x: number; y: number } | undefined} */
+			let lastPosition;
+			/** @type {import('../webviewMessages').FromWebviewMessage['did-mouse-move'] | undefined} */
+			let pendingEvent;
+			let scheduled = false;
+
+			return (/** @type {MouseEvent} */ event) => {
+				if (!event.isTrusted || (lastPosition?.x === event.screenX && lastPosition.y === event.screenY)) {
+					return;
+				}
+				lastPosition = { x: event.screenX, y: event.screenY };
+				pendingEvent = { screenX: event.screenX, screenY: event.screenY };
+				if (scheduled) {
+					return;
+				}
+				scheduled = true;
+				window.requestAnimationFrame(() => {
+					scheduled = false;
+					const event = pendingEvent;
+					pendingEvent = undefined;
+					if (!event) {
+						return;
+					}
+					hostMessaging.postMessage('did-mouse-move', {
+						screenX: event.screenX,
+						screenY: event.screenY,
+					});
+				});
+			};
+		})();
+		// #endregion Mouse activity forwarding
 
 		let isHandlingScroll = false;
 
@@ -913,6 +962,7 @@
 		// Also forward events before the contents of the webview have loaded
 		window.addEventListener('keydown', handleInnerKeydown);
 		window.addEventListener('keyup', handleInnerKeyup);
+		window.addEventListener('mousemove', handleMouseMove, true);
 		window.addEventListener('dragenter', handleInnerDragStartEvent);
 		window.addEventListener('dragover', handleInnerDragEvent);
 		window.addEventListener('drag', handleInnerDragEvent);
@@ -944,6 +994,9 @@
 				}
 			});
 
+			/** @type {WeakMap<Document, HTMLElement>} */
+			const lastFocusedElements = new WeakMap();
+
 			// propagate focus
 			hostMessaging.onMessage('focus', () => {
 				const activeFrame = getActiveFrame();
@@ -965,9 +1018,12 @@
 			// update iframe-contents
 			let updateId = 0;
 			hostMessaging.onMessage('content', async (_event, /** @type {import('../webviewMessages').UpdateContentEvent} */ data) => {
+				perfMark('content/started');
+
 				const currentUpdateId = ++updateId;
 				try {
 					await workerReady;
+					perfMark('content/workerReady');
 				} catch (e) {
 					console.error(`Webview fatal error: ${e}`);
 					hostMessaging.postMessage('fatal-error', { message: e + '' });
@@ -1020,6 +1076,7 @@
 				newFrame.title = data.title;
 				newFrame.setAttribute('id', 'pending-frame');
 				newFrame.setAttribute('frameborder', '0');
+				newFrame.allowFullscreen = !!options.allowFullscreen;
 
 				const sandboxRules = new Set(['allow-same-origin', 'allow-pointer-lock']);
 				if (options.allowScripts) {
@@ -1032,6 +1089,10 @@
 				newFrame.setAttribute('sandbox', Array.from(sandboxRules).join(' '));
 
 				const allowRules = ['cross-origin-isolated;', 'autoplay;'];
+				const supportedFeatures = /** @type {HTMLIFrameElement & { featurePolicy?: { features(): string[] } }} */ (newFrame).featurePolicy?.features();
+				if (supportedFeatures?.includes('local-network-access')) {
+					allowRules.push('local-network-access;');
+				}
 				if (!isFirefox && options.allowScripts) {
 					allowRules.push('clipboard-read;', 'clipboard-write;');
 				}
@@ -1056,12 +1117,20 @@
 				 * @param {Document} contentDocument
 				 */
 				function onFrameLoaded(contentDocument) {
+					perfMark('content/innerFrameLoaded')
+
 					// Workaround for https://bugs.chromium.org/p/chromium/issues/detail?id=978325
 					setTimeout(() => {
+						// If the frame is no longer mounted, loading has stopped
+						if (!newFrame.parentElement) {
+							return;
+						}
+
 						contentDocument.open();
 						contentDocument.write(newDocument);
 						contentDocument.close();
 						hookupOnLoadHandlers(newFrame);
+						perfMark('content/wroteInnerContent')
 
 						if (initialStyleVersion !== styleVersion) {
 							applyStyles(contentDocument, contentDocument.body);
@@ -1087,6 +1156,11 @@
 					}, 10);
 				} else {
 					assertIsDefined(newFrame.contentWindow).addEventListener('DOMContentLoaded', e => {
+						// If the frame is no longer mounted, loading has stopped
+						if (!newFrame.parentElement) {
+							return;
+						}
+
 						const contentDocument = e.target ? (/** @type {HTMLDocument} */ (e.target)) : undefined;
 						onFrameLoaded(assertIsDefined(contentDocument));
 					});
@@ -1117,9 +1191,32 @@
 
 						contentWindow.addEventListener('scroll', handleInnerScroll);
 						contentWindow.addEventListener('wheel', handleWheel);
+						contentWindow.addEventListener('focusin', () => {
+							const focused = /** @type {HTMLElement | null} */ (contentDocument.activeElement);
+							if (focused && focused !== contentDocument.body && focused !== contentDocument.documentElement) {
+								lastFocusedElements.set(contentDocument, focused);
+							}
+						});
 
 						if (wasFocused) {
 							contentWindow.focus();
+						}
+
+						// Get body size
+						const docEl = contentDocument.documentElement;
+						if (docEl) {
+							const postSize = () => {
+								hostMessaging.postMessage('updated-intrinsic-content-size', {
+									width: docEl.offsetWidth,
+									height: options.includeHorizontalScrollbarInContentHeight
+										? Math.ceil(docEl.getBoundingClientRect().height + Math.max(0, contentWindow.innerHeight - docEl.clientHeight))
+										: docEl.offsetHeight
+								});
+							};
+
+							const resizeObserver = new ResizeObserver(postSize);
+							resizeObserver.observe(docEl);
+							postSize();
 						}
 
 						pendingMessages.forEach((message) => {
@@ -1133,17 +1230,28 @@
 				 * @param {HTMLIFrameElement} newFrame
 				 */
 				function hookupOnLoadHandlers(newFrame) {
+					// If the frame is no longer mounted, loading has stopped
+					if (!newFrame.parentElement) {
+						return;
+					}
+
 					clearTimeout(loadTimeout);
 					loadTimeout = undefined;
 					loadTimeout = setTimeout(() => {
 						clearTimeout(loadTimeout);
 						loadTimeout = undefined;
+						if (!newFrame.parentElement) {
+							return;
+						}
 						onLoad(assertIsDefined(newFrame.contentDocument), assertIsDefined(newFrame.contentWindow));
 					}, 200);
 
 					const contentWindow = assertIsDefined(newFrame.contentWindow);
 
 					contentWindow.addEventListener('load', function (e) {
+						if (!newFrame.parentElement) {
+							return;
+						}
 						const contentDocument = /** @type {Document} */ (e.target);
 
 						if (loadTimeout) {
@@ -1158,6 +1266,7 @@
 					contentWindow.addEventListener('auxclick', handleAuxClick);
 					contentWindow.addEventListener('keydown', handleInnerKeydown);
 					contentWindow.addEventListener('keyup', handleInnerKeyup);
+					contentWindow.addEventListener('mousemove', handleMouseMove, true);
 					contentWindow.addEventListener('contextmenu', e => {
 						if (e.defaultPrevented) {
 							// Extension code has already handled this event
@@ -1206,16 +1315,6 @@
 					unloadMonitor.onIframeLoaded(newFrame);
 				}
 
-				if (!disableServiceWorker && outerIframeMessageChannel) {
-					outerIframeMessageChannel.port1.onmessage = event => {
-						switch (event.data.channel) {
-							case 'load-resource':
-							case 'load-localhost':
-								hostMessaging.postMessage(event.data.channel, event.data);
-								return;
-						}
-					};
-				}
 			});
 
 			// propagate vscode-context-menu-visible class
@@ -1255,7 +1354,26 @@
 				if (!target) {
 					return;
 				}
-				assertIsDefined(target.contentDocument).execCommand(data);
+				const contentDocument = assertIsDefined(target.contentDocument);
+				// A frame nested in the content handles edit commands itself while it has focus,
+				// and running them here would act on the content around it instead.
+				if (contentDocument.hasFocus() && /^(IFRAME|FRAME|OBJECT|EMBED)$/.test(contentDocument.activeElement?.tagName ?? '')) {
+					return;
+				}
+				// Commands invoked from host menus run while focus is outside the webview, and browsers
+				// such as Chrome reject native clipboard commands in an unfocused document.
+				if (!contentDocument.hasFocus()) {
+					target.contentWindow?.focus();
+				}
+				const lastFocused = lastFocusedElements.get(contentDocument);
+				const selection = contentDocument.getSelection();
+				// Restoring focus to an input would discard a selection in non-focusable content.
+				if ((!selection || selection.isCollapsed)
+					&& (contentDocument.activeElement === contentDocument.body || contentDocument.activeElement === contentDocument.documentElement)
+					&& lastFocused?.isConnected && lastFocused.ownerDocument === contentDocument) {
+					lastFocused.focus({ preventScroll: true });
+				}
+				contentDocument.execCommand(data);
 			});
 
 			/** @type {string | undefined} */

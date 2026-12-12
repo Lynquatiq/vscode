@@ -20,9 +20,9 @@ import { ITextModel, TrackedRangeStickiness, IModelDeltaDecoration, ICursorState
 import { RawContentChangedType, ModelInjectedTextChangedEvent, InternalModelContentChangeEvent } from '../textModelEvents.js';
 import { VerticalRevealType, ViewCursorStateChangedEvent, ViewRevealRangeRequestEvent } from '../viewEvents.js';
 import { dispose, Disposable } from '../../../base/common/lifecycle.js';
-import { ICoordinatesConverter } from '../viewModel.js';
 import { CursorStateChangedEvent, ViewModelEventsCollector } from '../viewModelEventDispatcher.js';
-import { TextModelEditReason, EditReasons } from '../textModelEditReason.js';
+import { TextModelEditSource, EditSources } from '../textModelEditSource.js';
+import { ICoordinatesConverter } from '../coordinatesConverter.js';
 
 export class CursorsController extends Disposable {
 
@@ -90,14 +90,18 @@ export class CursorsController extends Disposable {
 	private _validateAutoClosedActions(): void {
 		if (this._autoClosedActions.length > 0) {
 			const selections: Range[] = this._cursors.getSelections();
-			for (let i = 0; i < this._autoClosedActions.length; i++) {
-				const autoClosedAction = this._autoClosedActions[i];
-				if (!autoClosedAction.isValid(selections)) {
-					autoClosedAction.dispose();
-					this._autoClosedActions.splice(i, 1);
-					i--;
+			const validActions: AutoClosedAction[] = [];
+			const invalidActions: AutoClosedAction[] = [];
+			for (const autoClosedAction of this._autoClosedActions) {
+				if (autoClosedAction.isValid(selections)) {
+					validActions.push(autoClosedAction);
+				} else {
+					invalidActions.push(autoClosedAction);
 				}
 			}
+			// Disposal fires decoration events whose listeners may re-enter the cursor.
+			this._autoClosedActions = validActions;
+			dispose(invalidActions);
 		}
 	}
 
@@ -347,7 +351,7 @@ export class CursorsController extends Disposable {
 		this._autoClosedActions.push(new AutoClosedAction(this._model, autoClosedCharactersDecorations, autoClosedEnclosingDecorations));
 	}
 
-	private _executeEditOperation(opResult: EditOperationResult | null, editReason: TextModelEditReason): void {
+	private _executeEditOperation(opResult: EditOperationResult | null, editReason: TextModelEditSource): void {
 
 		if (!opResult) {
 			// Nothing to execute
@@ -384,6 +388,10 @@ export class CursorsController extends Disposable {
 
 		if (opResult.shouldPushStackElementAfter) {
 			this._model.pushStackElement();
+		}
+
+		if (result && opResult.followUp) {
+			this._executeEditOperation(opResult.followUp(this.getSelections()), editReason);
 		}
 	}
 
@@ -464,9 +472,9 @@ export class CursorsController extends Disposable {
 		return indices;
 	}
 
-	public executeEdits(eventsCollector: ViewModelEventsCollector, source: string | null | undefined, edits: IIdentifiedSingleEditOperation[], cursorStateComputer: ICursorStateComputer, reason: TextModelEditReason): void {
+	public executeEdits(eventsCollector: ViewModelEventsCollector, source: string | null | undefined, edits: IIdentifiedSingleEditOperation[], cursorStateComputer: ICursorStateComputer, reason: TextModelEditSource): void {
 		let autoClosingIndices: [number, number][] | null = null;
-		if (source === 'snippet') {
+		if (source === 'snippet' || source === 'suggest') {
 			autoClosingIndices = this._findAutoClosingPairs(edits);
 		}
 
@@ -540,7 +548,7 @@ export class CursorsController extends Disposable {
 	}
 
 	public endComposition(eventsCollector: ViewModelEventsCollector, source?: string | null | undefined): void {
-		const reason = EditReasons.cursor({ kind: 'compositionEnd', detailedSource: source });
+		const reason = EditSources.cursor({ kind: 'compositionEnd', detailedSource: source });
 
 		const compositionOutcome = this._compositionState ? this._compositionState.deduceOutcome(this._model, this.getSelections()) : null;
 		this._compositionState = null;
@@ -554,7 +562,7 @@ export class CursorsController extends Disposable {
 	}
 
 	public type(eventsCollector: ViewModelEventsCollector, text: string, source?: string | null | undefined): void {
-		const reason = EditReasons.cursor({ kind: 'type', detailedSource: source });
+		const reason = EditSources.cursor({ kind: 'type', detailedSource: source });
 
 		this._executeEdit(() => {
 			if (source === 'keyboard') {
@@ -579,7 +587,7 @@ export class CursorsController extends Disposable {
 	}
 
 	public compositionType(eventsCollector: ViewModelEventsCollector, text: string, replacePrevCharCnt: number, replaceNextCharCnt: number, positionDelta: number, source?: string | null | undefined): void {
-		const reason = EditReasons.cursor({ kind: 'compositionType', detailedSource: source });
+		const reason = EditSources.cursor({ kind: 'compositionType', detailedSource: source });
 
 		if (text.length === 0 && replacePrevCharCnt === 0 && replaceNextCharCnt === 0) {
 			// this edit is a no-op
@@ -598,23 +606,23 @@ export class CursorsController extends Disposable {
 		}, eventsCollector, source);
 	}
 
-	public paste(eventsCollector: ViewModelEventsCollector, text: string, pasteOnNewLine: boolean, multicursorText?: string[] | null | undefined, source?: string | null | undefined): void {
-		const reason = EditReasons.cursor({ kind: 'paste', detailedSource: source });
+	public paste(eventsCollector: ViewModelEventsCollector, text: string, pasteOnNewLine: boolean, multicursorText?: string[] | null | undefined, source?: string | null | undefined, isBlock: boolean = false): void {
+		const reason = EditSources.cursor({ kind: 'paste', detailedSource: source });
 
 		this._executeEdit(() => {
-			this._executeEditOperation(TypeOperations.paste(this.context.cursorConfig, this._model, this.getSelections(), text, pasteOnNewLine, multicursorText || []), reason);
+			this._executeEditOperation(TypeOperations.paste(this.context.cursorConfig, this._model, this.getSelections(), text, pasteOnNewLine, multicursorText || [], isBlock), reason);
 		}, eventsCollector, source, CursorChangeReason.Paste);
 	}
 
 	public cut(eventsCollector: ViewModelEventsCollector, source?: string | null | undefined): void {
-		const reason = EditReasons.cursor({ kind: 'cut', detailedSource: source });
+		const reason = EditSources.cursor({ kind: 'cut', detailedSource: source });
 		this._executeEdit(() => {
 			this._executeEditOperation(DeleteOperations.cut(this.context.cursorConfig, this._model, this.getSelections()), reason);
 		}, eventsCollector, source);
 	}
 
 	public executeCommand(eventsCollector: ViewModelEventsCollector, command: editorCommon.ICommand, source?: string | null | undefined): void {
-		const reason = EditReasons.cursor({ kind: 'executeCommand', detailedSource: source });
+		const reason = EditSources.cursor({ kind: 'executeCommand', detailedSource: source });
 
 		this._executeEdit(() => {
 			this._cursors.killSecondaryCursors();
@@ -627,7 +635,7 @@ export class CursorsController extends Disposable {
 	}
 
 	public executeCommands(eventsCollector: ViewModelEventsCollector, commands: editorCommon.ICommand[], source?: string | null | undefined): void {
-		const reason = EditReasons.cursor({ kind: 'executeCommands', detailedSource: source });
+		const reason = EditSources.cursor({ kind: 'executeCommands', detailedSource: source });
 
 		this._executeEdit(() => {
 			this._executeEditOperation(new EditOperationResult(EditOperationType.Other, commands, {
@@ -693,8 +701,10 @@ class AutoClosedAction {
 	}
 
 	public dispose(): void {
-		this._autoClosedCharactersDecorations = this._model.deltaDecorations(this._autoClosedCharactersDecorations, []);
-		this._autoClosedEnclosingDecorations = this._model.deltaDecorations(this._autoClosedEnclosingDecorations, []);
+		this._model.changeDecorations(accessor => {
+			this._autoClosedCharactersDecorations = accessor.deltaDecorations(this._autoClosedCharactersDecorations, []);
+			this._autoClosedEnclosingDecorations = accessor.deltaDecorations(this._autoClosedEnclosingDecorations, []);
+		});
 	}
 
 	public getAutoClosedCharactersRanges(): Range[] {
@@ -756,7 +766,7 @@ interface ICommandsData {
 
 export class CommandExecutor {
 
-	public static executeCommands(model: ITextModel, selectionsBefore: Selection[], commands: (editorCommon.ICommand | null)[], editReason: TextModelEditReason = EditReasons.unknown({ name: 'executeCommands' })): Selection[] | null {
+	public static executeCommands(model: ITextModel, selectionsBefore: Selection[], commands: (editorCommon.ICommand | null)[], editReason: TextModelEditSource = EditSources.unknown({ name: 'executeCommands' })): Selection[] | null {
 
 		const ctx: IExecContext = {
 			model: model,
@@ -774,7 +784,7 @@ export class CommandExecutor {
 		return result;
 	}
 
-	private static _innerExecuteCommands(ctx: IExecContext, commands: (editorCommon.ICommand | null)[], editReason: TextModelEditReason): Selection[] | null {
+	private static _innerExecuteCommands(ctx: IExecContext, commands: (editorCommon.ICommand | null)[], editReason: TextModelEditSource): Selection[] | null {
 
 		if (this._arrayIsEmpty(commands)) {
 			return null;

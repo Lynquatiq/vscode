@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as DOM from '../../../../../../base/browser/dom.js';
+import * as domSanitize from '../../../../../../base/browser/domSanitize.js';
 import { renderIcon } from '../../../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { disposableTimeout, raceCancellation } from '../../../../../../base/common/async.js';
 import { CancellationTokenSource } from '../../../../../../base/common/cancellation.js';
@@ -26,14 +27,16 @@ import { ServiceCollection } from '../../../../../../platform/instantiation/comm
 import { IKeybindingService } from '../../../../../../platform/keybinding/common/keybinding.js';
 import { CellEditState, CellFocusMode, CellFoldingState, EXPAND_CELL_INPUT_COMMAND_ID, IActiveNotebookEditorDelegate, ICellViewModel } from '../../notebookBrowser.js';
 import { collapsedIcon, expandedIcon } from '../../notebookIcons.js';
-import { CellEditorOptions } from './cellEditorOptions.js';
-import { MarkdownCellRenderTemplate } from '../notebookRenderingCommon.js';
+import { CellEditorOptions, cellEditorViewBackgrounds } from './cellEditorOptions.js';
+import { CellEditorOverflowWidgets } from './cellEditorOverflowWidgets.js';
+import { collapsedCellTTPolicy, MarkdownCellRenderTemplate } from '../notebookRenderingCommon.js';
 import { MarkupCellViewModel } from '../../viewModel/markupCellViewModel.js';
 import { WordHighlighterContribution } from '../../../../../../editor/contrib/wordHighlighter/browser/wordHighlighter.js';
 
 export class MarkupCell extends Disposable {
 
 	private editor: CodeEditorWidget | null = null;
+	private editorOverflowWidgets: CellEditorOverflowWidgets | undefined;
 
 	private markdownAccessibilityContainer!: HTMLElement;
 	private editorPart: HTMLElement;
@@ -223,6 +226,7 @@ export class MarkupCell extends Disposable {
 
 	override dispose() {
 		this._isDisposed = true;
+		this.editorOverflowWidgets?.setVisible(false);
 
 		// move focus back to the cell list otherwise the focus goes to body
 		if (this.notebookEditor.getActiveCell() === this.viewCell && this.viewCell.focusMode === CellFocusMode.Editor && (this.notebookEditor.hasEditorFocus() || this.notebookEditor.getDomNode().ownerDocument.activeElement === this.notebookEditor.getDomNode().ownerDocument.body)) {
@@ -252,6 +256,7 @@ export class MarkupCell extends Disposable {
 	private viewUpdateCollapsed(): void {
 		DOM.show(this.templateData.cellInputCollapsedContainer);
 		DOM.hide(this.editorPart);
+		this.editorOverflowWidgets?.setVisible(false);
 
 		this.templateData.cellInputCollapsedContainer.innerText = '';
 
@@ -261,7 +266,8 @@ export class MarkupCell extends Disposable {
 		const element = DOM.$('div');
 		element.classList.add('cell-collapse-preview');
 		const richEditorText = this.getRichText(this.viewCell.textBuffer, this.viewCell.language);
-		DOM.safeInnerHtml(element, richEditorText);
+		element.innerText = richEditorText;
+		element.innerHTML = (collapsedCellTTPolicy?.createHTML(richEditorText) ?? richEditorText) as string;
 		this.templateData.cellInputCollapsedContainer.appendChild(element);
 
 		const expandIcon = DOM.append(element, DOM.$('span.expandInputIcon'));
@@ -278,6 +284,7 @@ export class MarkupCell extends Disposable {
 		this.viewCell.renderedMarkdownHeight = 0;
 		this.viewCell.layoutChange({});
 	}
+
 
 	private getRichText(buffer: IReadonlyTextBuffer, language: string) {
 		return tokenizeToStringSync(this.languageService, buffer.getLineContent(1), language);
@@ -320,22 +327,23 @@ export class MarkupCell extends Disposable {
 			this.templateData.editorContainer.innerText = '';
 
 			// create a special context key service that set the inCompositeEditor-contextkey
-			const editorContextKeyService = this.contextKeyService.createScoped(this.templateData.editorPart);
+			const editorContextKeyService = this.editorDisposables.add(this.contextKeyService.createScoped(this.templateData.editorPart));
 			EditorContextKeys.inCompositeEditor.bindTo(editorContextKeyService).set(true);
 			const editorInstaService = this.editorDisposables.add(this.instantiationService.createChild(new ServiceCollection([IContextKeyService, editorContextKeyService])));
-			this.editorDisposables.add(editorContextKeyService);
-
+			this.editorOverflowWidgets = this.editorDisposables.add(new CellEditorOverflowWidgets(this.notebookEditor.getOverflowContainerDomNode()));
 			this.editor = this.editorDisposables.add(editorInstaService.createInstance(CodeEditorWidget, this.templateData.editorContainer, {
 				...this.editorOptions,
+				overflowWidgetsDomNode: this.editorOverflowWidgets.domNode,
 				dimension: {
 					width: width,
 					height: editorHeight
 				},
 				allowVariableLineHeights: false,
-				// overflowWidgetsDomNode: this.notebookEditor.getOverflowContainerDomNode()
 			}, {
-				contributions: this.notebookEditor.creationOptions.cellEditorContributions
+				contributions: this.notebookEditor.creationOptions.cellEditorContributions,
+				editorViewBackgrounds: cellEditorViewBackgrounds,
 			}));
+			this.editorOverflowWidgets.bindEditor(this.editor);
 			this.templateData.currentEditor = this.editor;
 			this.editorDisposables.add(this.editor.onDidBlurEditorWidget(() => {
 				if (this.editor) {
@@ -385,6 +393,7 @@ export class MarkupCell extends Disposable {
 			});
 		}
 
+		this.editorOverflowWidgets?.setVisible(true);
 		this.viewCell.editorHeight = editorHeight;
 		this.focusEditorIfNeeded();
 		this.renderedEditors.set(this.viewCell, this.editor);
@@ -393,6 +402,7 @@ export class MarkupCell extends Disposable {
 	private viewUpdatePreview(): void {
 		this.viewCell.detachTextEditor();
 		DOM.hide(this.editorPart);
+		this.editorOverflowWidgets?.setVisible(false);
 		DOM.hide(this.templateData.cellInputCollapsedContainer);
 		this.markdownAccessibilityContainer.ariaHidden = 'false';
 		this.templateData.container.classList.toggle('input-collapsed', false);
@@ -403,7 +413,7 @@ export class MarkupCell extends Disposable {
 		this.markdownAccessibilityContainer.innerText = '';
 		if (this.viewCell.renderedHtml) {
 			if (this.accessibilityService.isScreenReaderOptimized()) {
-				DOM.safeInnerHtml(this.markdownAccessibilityContainer, this.viewCell.renderedHtml);
+				domSanitize.safeSetInnerHtml(this.markdownAccessibilityContainer, this.viewCell.renderedHtml);
 			} else {
 				DOM.clearNode(this.markdownAccessibilityContainer);
 			}

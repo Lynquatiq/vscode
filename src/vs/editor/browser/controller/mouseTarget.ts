@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { IPointerHandlerHelper } from './mouseHandler.js';
+import { IPointerHandlerHelper, type IViewLineHitTestProvider } from './mouseHandler.js';
 import { IMouseTargetContentEmptyData, IMouseTargetMarginData, IMouseTarget, IMouseTargetContentEmpty, IMouseTargetContentText, IMouseTargetContentWidget, IMouseTargetMargin, IMouseTargetOutsideEditor, IMouseTargetOverlayWidget, IMouseTargetScrollbar, IMouseTargetTextarea, IMouseTargetUnknown, IMouseTargetViewZone, IMouseTargetContentTextData, IMouseTargetViewZoneData, MouseTargetType } from '../editorBrowser.js';
 import { ClientCoordinates, EditorMouseEvent, EditorPagePosition, PageCoordinates, CoordinatesRelativeToEditor } from '../editorDom.js';
 import { PartFingerprint, PartFingerprints } from '../view/viewPart.js';
@@ -18,11 +18,10 @@ import { IViewModel } from '../../common/viewModel.js';
 import { CursorColumns } from '../../common/core/cursorColumns.js';
 import * as dom from '../../../base/browser/dom.js';
 import { AtomicTabMoveOperations, Direction } from '../../common/cursor/cursorAtomicMoveOperations.js';
-import { PositionAffinity } from '../../common/model.js';
+import { PositionAffinity, TextDirection } from '../../common/model.js';
 import { InjectedText } from '../../common/modelLineProjectionData.js';
 import { Mutable } from '../../../base/common/types.js';
 import { Lazy } from '../../../base/common/lazy.js';
-import type { ViewLinesGpu } from '../viewParts/viewLinesGpu/viewLinesGpu.js';
 
 const enum HitTestResultType {
 	Unknown,
@@ -150,7 +149,7 @@ export class MouseTarget {
 	}
 
 	public static toString(target: IMouseTarget): string {
-		return this._typeToString(target.type) + ': ' + target.position + ' - ' + target.range + ' - ' + JSON.stringify((<any>target).detail);
+		return this._typeToString(target.type) + ': ' + target.position + ' - ' + target.range + ' - ' + JSON.stringify((target as unknown as Record<string, unknown>).detail);
 	}
 }
 
@@ -239,7 +238,7 @@ export class HitTestContext {
 	public readonly viewModel: IViewModel;
 	public readonly layoutInfo: EditorLayoutInfo;
 	public readonly viewDomNode: HTMLElement;
-	public readonly viewLinesGpu: ViewLinesGpu | undefined;
+	public readonly viewLineHitTestProvider: IViewLineHitTestProvider | undefined;
 	public readonly lineHeight: number;
 	public readonly stickyTabStops: boolean;
 	public readonly typicalHalfwidthCharacterWidth: number;
@@ -253,7 +252,7 @@ export class HitTestContext {
 		const options = context.configuration.options;
 		this.layoutInfo = options.get(EditorOption.layoutInfo);
 		this.viewDomNode = viewHelper.viewDomNode;
-		this.viewLinesGpu = viewHelper.viewLinesGpu;
+		this.viewLineHitTestProvider = viewHelper.viewLineHitTestProvider;
 		this.lineHeight = options.get(EditorOption.lineHeight);
 		this.stickyTabStops = options.get(EditorOption.stickyTabStops);
 		this.typicalHalfwidthCharacterWidth = options.get(EditorOption.fontInfo).typicalHalfwidthCharacterWidth;
@@ -367,6 +366,11 @@ export class HitTestContext {
 		return this._viewHelper.getLineWidth(lineNumber);
 	}
 
+	public isRtl(lineNumber: number): boolean {
+		return this.viewModel.getTextDirection(lineNumber) === TextDirection.RTL;
+
+	}
+
 	public visibleRangeForPosition(lineNumber: number, column: number): HorizontalPosition | null {
 		return this._viewHelper.visibleRangeForPosition(lineNumber, column);
 	}
@@ -443,7 +447,7 @@ class HitTestRequest extends BareHitTestRequest {
 	}
 
 	public override toString(): string {
-		return `pos(${this.pos.x},${this.pos.y}), editorPos(${this.editorPos.x},${this.editorPos.y}), relativePos(${this.relativePos.x},${this.relativePos.y}), mouseVerticalOffset: ${this.mouseVerticalOffset}, mouseContentHorizontalOffset: ${this.mouseContentHorizontalOffset}\n\ttarget: ${this.target ? (<HTMLElement>this.target).outerHTML : null}`;
+		return `pos(${this.pos.x},${this.pos.y}), editorPos(${this.editorPos.x},${this.editorPos.y}), relativePos(${this.relativePos.x},${this.relativePos.y}), mouseVerticalOffset: ${this.mouseVerticalOffset}, mouseContentHorizontalOffset: ${this.mouseContentHorizontalOffset}\n\ttarget: ${this.target ? this.target.outerHTML : null}`;
 	}
 
 	public get wouldBenefitFromHitTestTargetSwitch(): boolean {
@@ -476,7 +480,8 @@ class HitTestRequest extends BareHitTestRequest {
 		return MouseTarget.createMargin(type, this.target, this._getMouseColumn(position), position, range, detail);
 	}
 	public fulfillViewZone(type: MouseTargetType.GUTTER_VIEW_ZONE | MouseTargetType.CONTENT_VIEW_ZONE, position: Position, detail: IMouseTargetViewZoneData): IMouseTargetViewZone {
-		return MouseTarget.createViewZone(type, this.target, this._getMouseColumn(position), position, detail);
+		// Always return the usual mouse column for a view zone.
+		return MouseTarget.createViewZone(type, this.target, this._getMouseColumn(), position, detail);
 	}
 	public fulfillContentText(position: Position, range: EditorRange | null, detail: IMouseTargetContentTextData): IMouseTargetContentText {
 		return MouseTarget.createContentText(this.target, this._getMouseColumn(position), position, range, detail);
@@ -718,6 +723,12 @@ export class MouseTargetFactory {
 			offset -= ctx.layoutInfo.lineNumbersWidth;
 
 			// On the line decorations
+			if (!res.isAfterLines && !request.target.classList.contains('cldr')) {
+				// No line decoration (see `LinesDecorationsOverlay`) is under the mouse, so behave like a click on the content left of the text
+				const lineNumber = pos.lineNumber;
+				const column = ctx.isRtl(lineNumber) ? ctx.viewModel.getLineMaxColumn(lineNumber) : ctx.viewModel.getLineMinColumn(lineNumber);
+				return request.fulfillContentEmpty(new Position(lineNumber, column), { isAfterLines: false });
+			}
 			return request.fulfillMargin(MouseTargetType.GUTTER_LINE_DECORATIONS, pos, res.range, detail);
 		}
 		return null;
@@ -744,41 +755,60 @@ export class MouseTargetFactory {
 		// See https://github.com/microsoft/vscode/issues/46942
 		if (ElementPath.isStrictChildOfViewLines(request.targetPath)) {
 			const lineNumber = ctx.getLineNumberAtVerticalOffset(request.mouseVerticalOffset);
+			const lineLength = ctx.viewModel.getLineLength(lineNumber);
+			const lineWidth = ctx.getLineWidth(lineNumber);
+			if (lineLength === 0) {
+				const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
+				return request.fulfillContentEmpty(new Position(lineNumber, 1), detail);
+			}
+
+			const isRtl = ctx.isRtl(lineNumber);
+			if (isRtl) {
+				if (request.mouseContentHorizontalOffset + lineWidth <= ctx.layoutInfo.contentWidth - ctx.layoutInfo.verticalScrollbarWidth) {
+					const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
+					const pos = new Position(lineNumber, ctx.viewModel.getLineMaxColumn(lineNumber));
+					return request.fulfillContentEmpty(pos, detail);
+				}
+			} else if (request.mouseContentHorizontalOffset >= lineWidth) {
+				const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
+				const pos = new Position(lineNumber, ctx.viewModel.getLineMaxColumn(lineNumber));
+				return request.fulfillContentEmpty(pos, detail);
+			}
+		} else {
+			// The event targets the `.view-lines` container itself. This always happens with the GPU renderer,
+			// and with the DOM renderer at a sub-pixel edge of the lines, where the browser hit tests at whole
+			// pixels while the mouse offset still maps into a line. An empty line has no text to hit test
+			const lineNumber = ctx.getLineNumberAtVerticalOffset(request.mouseVerticalOffset);
 			if (ctx.viewModel.getLineLength(lineNumber) === 0) {
 				const lineWidth = ctx.getLineWidth(lineNumber);
 				const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
 				return request.fulfillContentEmpty(new Position(lineNumber, 1), detail);
 			}
 
-			const lineWidth = ctx.getLineWidth(lineNumber);
-			if (request.mouseContentHorizontalOffset >= lineWidth) {
-				// TODO: This is wrong for RTL
-				const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
-				const pos = new Position(lineNumber, ctx.viewModel.getLineMaxColumn(lineNumber));
-				return request.fulfillContentEmpty(pos, detail);
-			}
-		} else {
-			if (ctx.viewLinesGpu) {
-				const lineNumber = ctx.getLineNumberAtVerticalOffset(request.mouseVerticalOffset);
-				if (ctx.viewModel.getLineLength(lineNumber) === 0) {
-					const lineWidth = ctx.getLineWidth(lineNumber);
-					const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
-					return request.fulfillContentEmpty(new Position(lineNumber, 1), detail);
-				}
-
+			if (ctx.viewLineHitTestProvider) {
 				const lineWidth = ctx.getLineWidth(lineNumber);
-				if (request.mouseContentHorizontalOffset >= lineWidth) {
-					// TODO: This is wrong for RTL
+				const isRtl = ctx.isRtl(lineNumber);
+				if (isRtl) {
+					if (request.mouseContentHorizontalOffset + lineWidth <= ctx.layoutInfo.contentWidth - ctx.layoutInfo.verticalScrollbarWidth) {
+						const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
+						const pos = new Position(lineNumber, ctx.viewModel.getLineMaxColumn(lineNumber));
+						return request.fulfillContentEmpty(pos, detail);
+					}
+				} else if (request.mouseContentHorizontalOffset >= lineWidth) {
 					const detail = createEmptyContentDataInLines(request.mouseContentHorizontalOffset - lineWidth);
 					const pos = new Position(lineNumber, ctx.viewModel.getLineMaxColumn(lineNumber));
 					return request.fulfillContentEmpty(pos, detail);
 				}
 
-				const position = ctx.viewLinesGpu.getPositionAtCoordinate(lineNumber, request.mouseContentHorizontalOffset);
-				if (position) {
+				const hitPosition = ctx.viewLineHitTestProvider.getPositionAtCoordinate(lineNumber, request.mouseContentHorizontalOffset);
+				if (hitPosition) {
+					// Like `doHitTest`, report the injected text (inlay hints, ghost text, color swatches) under the mouse,
+					// and move the position out of it
+					const injectedText = ctx.viewModel.getInjectedTextAt(hitPosition);
+					const position = ctx.viewModel.normalizePosition(hitPosition, PositionAffinity.None);
 					const detail: IMouseTargetContentTextData = {
-						injectedText: null,
-						mightBeForeignElement: false
+						injectedText,
+						mightBeForeignElement: !!injectedText
 					};
 					return request.fulfillContentText(position, EditorRange.fromPositions(position, position), detail);
 				}
@@ -972,12 +1002,15 @@ export class MouseTargetFactory {
 		const shadowRoot = dom.getShadowRoot(ctx.viewDomNode);
 		let range: Range;
 		if (shadowRoot) {
+			// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
 			if (typeof (<any>shadowRoot).caretRangeFromPoint === 'undefined') {
 				range = shadowCaretRangeFromPoint(shadowRoot, coords.clientX, coords.clientY);
 			} else {
+				// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
 				range = (<any>shadowRoot).caretRangeFromPoint(coords.clientX, coords.clientY);
 			}
 		} else {
+			// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
 			range = (<any>ctx.viewDomNode.ownerDocument).caretRangeFromPoint(coords.clientX, coords.clientY);
 		}
 
@@ -1007,7 +1040,7 @@ export class MouseTargetFactory {
 			const parent2ClassName = parent2 && parent2.nodeType === parent2.ELEMENT_NODE ? (<HTMLElement>parent2).className : null;
 
 			if (parent2ClassName === ViewLine.CLASS_NAME) {
-				return HitTestResult.createFromDOMInfo(ctx, <HTMLElement>startContainer, (<HTMLElement>startContainer).textContent!.length);
+				return HitTestResult.createFromDOMInfo(ctx, <HTMLElement>startContainer, (<HTMLElement>startContainer).textContent.length);
 			} else {
 				return new UnknownHitTestResult(<HTMLElement>startContainer);
 			}
@@ -1020,6 +1053,7 @@ export class MouseTargetFactory {
 	 * Most probably Gecko
 	 */
 	private static _doHitTestWithCaretPositionFromPoint(ctx: HitTestContext, coords: ClientCoordinates): HitTestResult {
+		// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
 		const hitResult: { offsetNode: Node; offset: number } = (<any>ctx.viewDomNode.ownerDocument).caretPositionFromPoint(coords.clientX, coords.clientY);
 
 		if (hitResult.offsetNode.nodeType === hitResult.offsetNode.TEXT_NODE) {
@@ -1072,8 +1106,10 @@ export class MouseTargetFactory {
 	public static doHitTest(ctx: HitTestContext, request: BareHitTestRequest): HitTestResult {
 
 		let result: HitTestResult = new UnknownHitTestResult();
+		// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
 		if (typeof (<any>ctx.viewDomNode.ownerDocument).caretRangeFromPoint === 'function') {
 			result = this._doHitTestWithCaretRangeFromPoint(ctx, request);
+			// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
 		} else if ((<any>ctx.viewDomNode.ownerDocument).caretPositionFromPoint) {
 			result = this._doHitTestWithCaretPositionFromPoint(ctx, request.pos.toClientCoordinates(dom.getWindow(ctx.viewDomNode)));
 		}
@@ -1093,14 +1129,15 @@ function shadowCaretRangeFromPoint(shadowRoot: ShadowRoot, x: number, y: number)
 	const range = document.createRange();
 
 	// Get the element under the point
-	let el: Element | null = (<any>shadowRoot).elementFromPoint(x, y);
-
-	if (el !== null) {
+	// eslint-disable-next-line local/code-no-any-casts, @typescript-eslint/no-explicit-any
+	let el: HTMLElement | null = (<any>shadowRoot).elementFromPoint(x, y);
+	// When el is not null, it may be div.monaco-mouse-cursor-text Element, which has not childNodes, we don't need to handle it.
+	if (el?.hasChildNodes()) {
 		// Get the last child of the element until its firstChild is a text node
 		// This assumes that the pointer is on the right of the line, out of the tokens
 		// and that we want to get the offset of the last token of the line
 		while (el && el.firstChild && el.firstChild.nodeType !== el.firstChild.TEXT_NODE && el.lastChild && el.lastChild.firstChild) {
-			el = <Element>el.lastChild;
+			el = <HTMLElement>el.lastChild;
 		}
 
 		// Grab its rect
@@ -1108,16 +1145,17 @@ function shadowCaretRangeFromPoint(shadowRoot: ShadowRoot, x: number, y: number)
 
 		// And its font (the computed shorthand font property might be empty, see #3217)
 		const elWindow = dom.getWindow(el);
-		const fontStyle = elWindow.getComputedStyle(el, null).getPropertyValue('font-style');
-		const fontVariant = elWindow.getComputedStyle(el, null).getPropertyValue('font-variant');
-		const fontWeight = elWindow.getComputedStyle(el, null).getPropertyValue('font-weight');
-		const fontSize = elWindow.getComputedStyle(el, null).getPropertyValue('font-size');
-		const lineHeight = elWindow.getComputedStyle(el, null).getPropertyValue('line-height');
-		const fontFamily = elWindow.getComputedStyle(el, null).getPropertyValue('font-family');
+		const computedStyle = elWindow.getComputedStyle(el, null);
+		const fontStyle = computedStyle.getPropertyValue('font-style');
+		const fontVariant = computedStyle.getPropertyValue('font-variant');
+		const fontWeight = computedStyle.getPropertyValue('font-weight');
+		const fontSize = computedStyle.getPropertyValue('font-size');
+		const lineHeight = computedStyle.getPropertyValue('line-height');
+		const fontFamily = computedStyle.getPropertyValue('font-family');
 		const font = `${fontStyle} ${fontVariant} ${fontWeight} ${fontSize}/${lineHeight} ${fontFamily}`;
 
 		// And also its txt content
-		const text = (el as any).innerText;
+		const text = el.innerText;
 
 		// Position the pixel cursor at the left of the element
 		let pixelCursor = rect.left;

@@ -120,6 +120,7 @@ export class ProductIconThemeData implements IWorkbenchProductIconTheme {
 					case 'settingsId':
 					case 'styleSheetContent':
 					case 'watch':
+						// eslint-disable-next-line local/code-no-any-casts
 						(theme as any)[key] = data[key];
 						break;
 					case 'location':
@@ -268,7 +269,12 @@ function _resolveIconDefinition(iconContribution: IconContribution, iconThemeDoc
 	const iconDefinitions = iconThemeDocument.iconDefinitions;
 	let definition: IconDefinition | undefined = iconDefinitions.get(iconContribution.id);
 	let defaults = iconContribution.defaults;
+	const visited = new Set<string>();
 	while (!definition && ThemeIcon.isThemeIcon(defaults)) {
+		if (visited.has(defaults.id)) {
+			return undefined;
+		}
+		visited.add(defaults.id);
 		// look if an inherited icon has a definition
 		const ic = iconRegistry.getIcon(defaults.id);
 		if (ic) {

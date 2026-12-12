@@ -20,7 +20,9 @@ export class ViewLineOptions {
 	public readonly lineHeight: number;
 	public readonly stopRenderingLineAfter: number;
 	public readonly fontLigatures: string;
+	public readonly verticalScrollbarSize: number;
 	public readonly useGpu: boolean;
+	public readonly useTwoCellFullwidthCharacters: boolean;
 
 	constructor(config: IEditorConfiguration, themeType: ColorScheme) {
 		this.themeType = themeType;
@@ -40,7 +42,9 @@ export class ViewLineOptions {
 		this.lineHeight = options.get(EditorOption.lineHeight);
 		this.stopRenderingLineAfter = options.get(EditorOption.stopRenderingLineAfter);
 		this.fontLigatures = options.get(EditorOption.fontLigatures);
+		this.verticalScrollbarSize = options.get(EditorOption.scrollbar).verticalScrollbarSize;
 		this.useGpu = options.get(EditorOption.experimentalGpuAcceleration) === 'on';
+		this.useTwoCellFullwidthCharacters = options.get(EditorOption.effectiveFullwidthCharacterWidth) === 'twoCells';
 	}
 
 	public equals(other: ViewLineOptions): boolean {
@@ -57,7 +61,9 @@ export class ViewLineOptions {
 			&& this.lineHeight === other.lineHeight
 			&& this.stopRenderingLineAfter === other.stopRenderingLineAfter
 			&& this.fontLigatures === other.fontLigatures
+			&& this.verticalScrollbarSize === other.verticalScrollbarSize
 			&& this.useGpu === other.useGpu
+			&& this.useTwoCellFullwidthCharacters === other.useTwoCellFullwidthCharacters
 		);
 	}
 }

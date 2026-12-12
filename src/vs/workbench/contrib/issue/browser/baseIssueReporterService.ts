@@ -2,18 +2,19 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
-import { $, isHTMLInputElement, isHTMLTextAreaElement, reset, windowOpenNoOpener } from '../../../../base/browser/dom.js';
+import { $, isHTMLInputElement, isHTMLTextAreaElement, reset } from '../../../../base/browser/dom.js';
 import { createStyleSheet } from '../../../../base/browser/domStylesheets.js';
-import { Button, unthemedButtonStyles } from '../../../../base/browser/ui/button/button.js';
+import { Button, ButtonWithDropdown, unthemedButtonStyles } from '../../../../base/browser/ui/button/button.js';
 import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
-import { mainWindow } from '../../../../base/browser/window.js';
+import { Action } from '../../../../base/common/actions.js';
 import { Delayer, RunOnceScheduler } from '../../../../base/common/async.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
+import { CancellationToken, CancellationTokenSource, cancelOnDispose } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { groupBy } from '../../../../base/common/collections.js';
 import { debounce } from '../../../../base/common/decorators.js';
-import { CancellationError } from '../../../../base/common/errors.js';
-import { Disposable } from '../../../../base/common/lifecycle.js';
+import { CancellationError, isCancellationError } from '../../../../base/common/errors.js';
+import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { isLinuxSnap, isMacintosh } from '../../../../base/common/platform.js';
 import { IProductConfiguration } from '../../../../base/common/product.js';
@@ -21,12 +22,20 @@ import { joinPath } from '../../../../base/common/resources.js';
 import { escape } from '../../../../base/common/strings.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
+import { createCancellableFetch } from '../../../../base/parts/request/common/fetch.js';
 import { localize } from '../../../../nls.js';
+import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
 import { IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
+import { withGitHubCredentialDeadline } from '../../../../platform/github/common/githubCredentialService.js';
+import { GitHubRequestError, isEqualAuthorization } from '../../../../platform/github/common/githubTypes.js';
+import { ILogService } from '../../../../platform/log/common/log.js';
+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { getIconsStyleSheet } from '../../../../platform/theme/browser/iconsStyleSheet.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
-import { IIssueFormService, IssueReporterData, IssueReporterExtensionData, IssueType } from '../common/issue.js';
+import { IAuthenticationService } from '../../../services/authentication/common/authentication.js';
+import { toGitHubAuthorizationContext } from '../../../services/github/common/githubService.js';
+import { IIssueFormService, ISimilarIssue, IssueReporterData, IssueReporterExtensionData, IssueType } from '../common/issue.js';
 import { normalizeGitHubUrl } from '../common/issueReporterUtil.js';
 import { IssueReporterModel, IssueReporterData as IssueReporterModelData } from './issueReporterModel.js';
 
@@ -37,12 +46,6 @@ const MAX_URL_LENGTH = 7500;
 // ref https://github.com/github/issues/issues/12858
 
 const MAX_EXTENSION_DATA_LENGTH = 60000;
-
-interface SearchResult {
-	html_url: string;
-	title: string;
-	state?: string;
-}
 
 enum IssueSource {
 	VSCode = 'vscode',
@@ -63,10 +66,17 @@ export class BaseIssueReporterService extends Disposable {
 	public loadingExtensionData = false;
 	public selectedExtension = '';
 	public delayedSubmit = new Delayer<void>(300);
-	public previewButton!: Button;
+	public publicGithubButton!: Button | ButtonWithDropdown;
+	public internalGithubButton!: Button | ButtonWithDropdown;
 	public nonGitHubIssueUrl = false;
 	public needsUpdate = false;
 	public acknowledged = false;
+	private createAction: Action;
+	private previewAction: Action;
+	private privateAction: Action;
+	private readonly similarIssueSearch = this._register(new MutableDisposable());
+	private similarIssueSearchGeneration = 0;
+	private readonly _disposeToken = cancelOnDispose(this._store);
 
 	constructor(
 		public disableExtensions: boolean,
@@ -79,14 +89,19 @@ export class BaseIssueReporterService extends Disposable {
 		public product: IProductConfiguration,
 		public readonly window: Window,
 		public readonly isWeb: boolean,
+		private readonly fetcher: typeof fetch = (input, init) => fetch(input, init),
 		@IIssueFormService public readonly issueFormService: IIssueFormService,
 		@IThemeService public readonly themeService: IThemeService,
 		@IFileService public readonly fileService: IFileService,
 		@IFileDialogService public readonly fileDialogService: IFileDialogService,
+		@IContextMenuService public readonly contextMenuService: IContextMenuService,
+		@IAuthenticationService public readonly authenticationService: IAuthenticationService,
+		@IOpenerService public readonly openerService: IOpenerService,
+		@ILogService private readonly logService: ILogService,
 	) {
 		super();
 		const targetExtension = data.extensionId ? data.enabledExtensions.find(extension => extension.id.toLocaleLowerCase() === data.extensionId?.toLocaleLowerCase()) : undefined;
-		this.issueReporterModel = new IssueReporterModel({
+		this.issueReporterModel = this._register(new IssueReporterModel({
 			...data,
 			issueType: data.issueType || IssueType.Bug,
 			versionInfo: {
@@ -96,25 +111,76 @@ export class BaseIssueReporterService extends Disposable {
 			extensionsDisabled: !!this.disableExtensions,
 			fileOnExtension: data.extensionId ? !targetExtension?.isBuiltin : undefined,
 			selectedExtension: targetExtension
-		});
+		}));
+
+		this._register(this.authenticationService.onDidChangeSessions(async () => {
+			const authorization = this.data.githubAuthorization;
+			// A caller-supplied token without a known session must not switch to another account.
+			if (!authorization && this.data.githubAccessToken) {
+				return;
+			}
+			const previousAuthState = !!this.data.githubAccessToken;
+
+			let githubAccessToken = '';
+			try {
+				const githubSessions = await this.authenticationService.getSessions('github');
+				const session = githubSessions.find(session => authorization
+					? isEqualAuthorization(authorization, toGitHubAuthorizationContext('github', session))
+					: session.scopes.includes('repo'));
+				githubAccessToken = session?.accessToken ?? '';
+				if (session) {
+					this.data.githubAuthorization ??= toGitHubAuthorizationContext('github', session);
+				}
+			} catch (e) {
+				// Ignore
+			}
+
+			this.data.githubAccessToken = githubAccessToken;
+
+			const currentAuthState = !!githubAccessToken;
+			if (previousAuthState !== currentAuthState) {
+				this.updateButtonStates();
+			}
+		}));
 
 		const fileOnMarketplace = data.issueSource === IssueSource.Marketplace;
 		const fileOnProduct = data.issueSource === IssueSource.VSCode;
 		this.issueReporterModel.update({ fileOnMarketplace, fileOnProduct });
 
-		//TODO: Handle case where extension is not activated
-		const issueReporterElement = this.getElementById('issue-reporter');
-		if (issueReporterElement) {
-			this.previewButton = this._register(new Button(issueReporterElement, unthemedButtonStyles));
-			const issueRepoName = document.createElement('a');
-			issueReporterElement.appendChild(issueRepoName);
-			issueRepoName.id = 'show-repo-name';
-			issueRepoName.classList.add('hidden');
-			this.updatePreviewButtonState();
-		}
+		this.createAction = this._register(new Action('issueReporter.create', localize('create', "Create on GitHub"), undefined, true, async () => {
+			this.delayedSubmit.trigger(async () => {
+				this.setSubmittingState(true);
+				try {
+					await this.createIssue(true);
+				} finally {
+					this.setSubmittingState(false);
+				}
+			});
+		}));
+		this.previewAction = this._register(new Action('issueReporter.preview', localize('preview', "Preview on GitHub"), undefined, true, async () => {
+			this.delayedSubmit.trigger(async () => {
+				this.setSubmittingState(true);
+				try {
+					await this.createIssue(false);
+				} finally {
+					this.setSubmittingState(false);
+				}
+			});
+		}));
+		this.privateAction = this._register(new Action('issueReporter.privateCreate', localize('privateCreate', "Create Internally"), undefined, true, async () => {
+			this.delayedSubmit.trigger(async () => {
+				this.setSubmittingState(true);
+				try {
+					await this.createIssue(true, true);
+				} finally {
+					this.setSubmittingState(false);
+				}
+			});
+		}));
 
 		const issueTitle = data.issueTitle;
 		if (issueTitle) {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const issueTitleElement = this.getElementById<HTMLInputElement>('issue-title');
 			if (issueTitleElement) {
 				issueTitleElement.value = issueTitle;
@@ -123,6 +189,7 @@ export class BaseIssueReporterService extends Disposable {
 
 		const issueBody = data.issueBody;
 		if (issueBody) {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const description = this.getElementById<HTMLTextAreaElement>('description');
 			if (description) {
 				description.value = issueBody;
@@ -131,6 +198,7 @@ export class BaseIssueReporterService extends Disposable {
 		}
 
 		if (this.window.document.documentElement.lang !== 'en') {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			show(this.getElementById('english'));
 		}
 
@@ -153,6 +221,13 @@ export class BaseIssueReporterService extends Disposable {
 		if ((data.data || data.uri) && targetExtension) {
 			this.updateExtensionStatus(targetExtension);
 		}
+
+		// initialize the reporting button(s)
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		const issueReporterElement = this.getElementById('issue-reporter');
+		if (issueReporterElement) {
+			this.updateButtonStates();
+		}
 	}
 
 	render(): void {
@@ -162,11 +237,240 @@ export class BaseIssueReporterService extends Disposable {
 	setInitialFocus() {
 		const { fileOnExtension } = this.issueReporterModel.getData();
 		if (fileOnExtension) {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const issueTitle = this.window.document.getElementById('issue-title');
 			issueTitle?.focus();
 		} else {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const issueType = this.window.document.getElementById('issue-type');
 			issueType?.focus();
+		}
+	}
+
+	public updateButtonStates() {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		const issueReporterElement = this.getElementById('issue-reporter');
+		if (!issueReporterElement) {
+			// shouldn't occur -- throw?
+			return;
+		}
+
+
+		// public elements section
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		let publicElements = this.getElementById('public-elements');
+		if (!publicElements) {
+			publicElements = document.createElement('div');
+			publicElements.id = 'public-elements';
+			publicElements.classList.add('public-elements');
+			issueReporterElement.appendChild(publicElements);
+		}
+		this.updatePublicGithubButton(publicElements);
+		this.updatePublicRepoLink(publicElements);
+
+
+		// private filing section
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		let internalElements = this.getElementById('internal-elements');
+		if (!internalElements) {
+			internalElements = document.createElement('div');
+			internalElements.id = 'internal-elements';
+			internalElements.classList.add('internal-elements');
+			internalElements.classList.add('hidden');
+			issueReporterElement.appendChild(internalElements);
+		}
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		let filingRow = this.getElementById('internal-top-row');
+		if (!filingRow) {
+			filingRow = document.createElement('div');
+			filingRow.id = 'internal-top-row';
+			filingRow.classList.add('internal-top-row');
+			internalElements.appendChild(filingRow);
+		}
+		this.updateInternalFilingNote(filingRow);
+		this.updateInternalGithubButton(filingRow);
+		this.updateInternalElementsVisibility();
+	}
+
+	private updateInternalFilingNote(container: HTMLElement) {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		let filingNote = this.getElementById('internal-preview-message');
+		if (!filingNote) {
+			filingNote = document.createElement('span');
+			filingNote.id = 'internal-preview-message';
+			filingNote.classList.add('internal-preview-message');
+			container.appendChild(filingNote);
+		}
+
+		filingNote.textContent = escape(localize('internalPreviewMessage', 'If your copilot debug logs contain private information:'));
+	}
+
+	private updatePublicGithubButton(container: HTMLElement): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		const issueReporterElement = this.getElementById('issue-reporter');
+		if (!issueReporterElement) {
+			return;
+		}
+
+		// Dispose of the existing button
+		if (this.publicGithubButton) {
+			this.publicGithubButton.dispose();
+		}
+
+		// setup button + dropdown if applicable
+		if (!this.acknowledged && this.needsUpdate) { // * old version and hasn't ack'd
+			this.publicGithubButton = this._register(new Button(container, unthemedButtonStyles));
+			this.publicGithubButton.label = localize('acknowledge', "Confirm Version Acknowledgement");
+			this.publicGithubButton.enabled = false;
+		} else if (this.data.githubAccessToken && this.isPreviewEnabled()) { // * has access token, create by default, preview dropdown
+			this.publicGithubButton = this._register(new ButtonWithDropdown(container, {
+				contextMenuProvider: this.contextMenuService,
+				actions: [this.previewAction],
+				addPrimaryActionToDropdown: false,
+				...unthemedButtonStyles
+			}));
+			this._register(this.publicGithubButton.onDidClick(() => {
+				this.createAction.run();
+			}));
+			this.publicGithubButton.label = localize('createOnGitHub', "Create on GitHub");
+			this.publicGithubButton.enabled = true;
+		} else if (this.data.githubAccessToken && !this.isPreviewEnabled()) { // * Access token but invalid preview state: simple Button (create only)
+			this.publicGithubButton = this._register(new Button(container, unthemedButtonStyles));
+			this._register(this.publicGithubButton.onDidClick(() => {
+				this.createAction.run();
+			}));
+			this.publicGithubButton.label = localize('createOnGitHub', "Create on GitHub");
+			this.publicGithubButton.enabled = true;
+		} else { // * No access token: simple Button (preview only)
+			this.publicGithubButton = this._register(new Button(container, unthemedButtonStyles));
+			this._register(this.publicGithubButton.onDidClick(() => {
+				this.previewAction.run();
+			}));
+			this.publicGithubButton.label = localize('previewOnGitHub', "Preview on GitHub");
+			this.publicGithubButton.enabled = true;
+		}
+
+		// make sure that the repo link is after the button
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		const repoLink = this.getElementById('show-repo-name');
+		if (repoLink) {
+			container.insertBefore(this.publicGithubButton.element, repoLink);
+		}
+	}
+
+	private updatePublicRepoLink(container: HTMLElement): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		let issueRepoName = this.getElementById('show-repo-name') as HTMLAnchorElement;
+		if (!issueRepoName) {
+			issueRepoName = document.createElement('a');
+			issueRepoName.id = 'show-repo-name';
+			issueRepoName.classList.add('hidden');
+			container.appendChild(issueRepoName);
+		}
+
+
+		const selectedExtension = this.issueReporterModel.getData().selectedExtension;
+		if (selectedExtension && selectedExtension.uri) {
+			const urlString = URI.revive(selectedExtension.uri).toString();
+			issueRepoName.href = urlString;
+			issueRepoName.addEventListener('click', (e) => this.openLink(e));
+			issueRepoName.addEventListener('auxclick', (e) => this.openLink(<MouseEvent>e));
+			const gitHubInfo = this.parseGitHubUrl(urlString);
+			issueRepoName.textContent = gitHubInfo ? gitHubInfo.owner + '/' + gitHubInfo.repositoryName : urlString;
+			Object.assign(issueRepoName.style, {
+				alignSelf: 'flex-end',
+				display: 'block',
+				fontSize: '13px',
+				padding: '4px 0px',
+				textDecoration: 'none',
+				width: 'auto'
+			});
+			show(issueRepoName);
+		} else if (issueRepoName) {
+			// clear styles
+			issueRepoName.removeAttribute('style');
+			hide(issueRepoName);
+		}
+	}
+
+	private updateInternalGithubButton(container: HTMLElement): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		const issueReporterElement = this.getElementById('issue-reporter');
+		if (!issueReporterElement) {
+			return;
+		}
+
+		// Dispose of the existing button
+		if (this.internalGithubButton) {
+			this.internalGithubButton.dispose();
+		}
+
+		if (this.data.githubAccessToken && this.data.privateUri) {
+			this.internalGithubButton = this._register(new Button(container, unthemedButtonStyles));
+			this._register(this.internalGithubButton.onDidClick(() => {
+				this.privateAction.run();
+			}));
+
+			this.internalGithubButton.element.id = 'internal-create-btn';
+			this.internalGithubButton.element.classList.add('internal-create-subtle');
+			this.internalGithubButton.label = localize('createInternally', "Create Internally");
+			this.internalGithubButton.enabled = true;
+			this.internalGithubButton.setTitle(this.data.privateUri.path!.slice(1));
+		}
+	}
+
+	private updateInternalElementsVisibility(): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
+		const container = this.getElementById('internal-elements');
+		if (!container) {
+			// shouldn't happen
+			return;
+		}
+
+		if (this.data.githubAccessToken && this.data.privateUri) {
+			show(container);
+			container.style.display = ''; //todo: necessary even with show?
+			if (this.internalGithubButton) {
+				this.internalGithubButton.enabled = this.publicGithubButton?.enabled ?? false;
+			}
+		} else {
+			hide(container);
+			container.style.display = 'none'; //todo: necessary even with hide?
+		}
+	}
+
+	private preSubmitButtonLabel: string | undefined;
+
+	private getSubmitButtonElement(): HTMLElement {
+		if (this.publicGithubButton instanceof ButtonWithDropdown) {
+			return this.publicGithubButton.primaryButton.element;
+		}
+		return this.publicGithubButton.element;
+	}
+
+	private setSubmittingState(submitting: boolean): void {
+		this.publicGithubButton.enabled = !submitting;
+		if (this.internalGithubButton) {
+			this.internalGithubButton.enabled = !submitting;
+		}
+
+		const buttonEl = this.getSubmitButtonElement();
+		if (submitting) {
+			const currentLabel = this.publicGithubButton instanceof ButtonWithDropdown
+				? this.publicGithubButton.primaryButton.label
+				: this.publicGithubButton.label;
+			this.preSubmitButtonLabel = typeof currentLabel === 'string' ? currentLabel : '';
+			this.publicGithubButton.label = localize('submittingIssue', "Submitting...");
+			const spinnerIcon = renderIcon(ThemeIcon.modify(Codicon.loading, 'spin'));
+			buttonEl.prepend(spinnerIcon);
+		} else {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
+			const spinnerEl = buttonEl.querySelector('.codicon-loading');
+			spinnerEl?.remove();
+			if (this.preSubmitButtonLabel !== undefined) {
+				this.publicGithubButton.label = this.preSubmitButtonLabel;
+				this.preSubmitButtonLabel = undefined;
+			}
 		}
 	}
 
@@ -187,10 +491,11 @@ export class BaseIssueReporterService extends Disposable {
 			return ext.isTheme ? 'themes' : 'nonThemes';
 		});
 
-		const numberOfThemeExtesions = themes && themes.length;
+		const numberOfThemeExtesions = (themes && themes.length) ?? 0;
 		this.issueReporterModel.update({ numberOfThemeExtesions, enabledNonThemeExtesions: nonThemes, allExtensions: installedExtensions });
-		this.updateExtensionTable(nonThemes, numberOfThemeExtesions);
+		this.updateExtensionTable(nonThemes ?? [], numberOfThemeExtesions);
 		if (this.disableExtensions || installedExtensions.length === 0) {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			(<HTMLButtonElement>this.getElementById('disableExtensions')).disabled = true;
 		}
 
@@ -233,6 +538,7 @@ export class BaseIssueReporterService extends Disposable {
 			}, extension.name);
 		};
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionsSelector = this.getElementById<HTMLSelectElement>('extension-selector');
 		if (extensionsSelector) {
 			const { selectedExtension } = this.issueReporterModel.getData();
@@ -259,11 +565,8 @@ export class BaseIssueReporterService extends Disposable {
 						if (openReporterData) {
 							if (this.selectedExtension === selectedExtensionId) {
 								this.removeLoading(iconElement, true);
-								// this.configuration.data = openReporterData;
 								this.data = openReporterData;
 							}
-							// else if (this.selectedExtension !== selectedExtensionId) {
-							// }
 						}
 						else {
 							if (!this.loadingExtensionData) {
@@ -290,6 +593,9 @@ export class BaseIssueReporterService extends Disposable {
 						this.updateExtensionStatus(matches[0]);
 					}
 				}
+
+				// Update internal action visibility after explicit selection
+				this.updateInternalElementsVisibility();
 			});
 		}
 
@@ -316,10 +622,11 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	private updateAcknowledgementState() {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const acknowledgementCheckbox = this.getElementById<HTMLInputElement>('includeAcknowledgement');
 		if (acknowledgementCheckbox) {
 			this.acknowledged = acknowledgementCheckbox.checked;
-			this.updatePreviewButtonState();
+			this.updateButtonStates();
 		}
 	}
 
@@ -336,6 +643,7 @@ export class BaseIssueReporterService extends Disposable {
 			this.updateAcknowledgementState();
 		});
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const showInfoElements = this.window.document.getElementsByClassName('showInfo');
 		for (let i = 0; i < showInfoElements.length; i++) {
 			const showInfo = showInfoElements.item(i)!;
@@ -358,6 +666,7 @@ export class BaseIssueReporterService extends Disposable {
 
 		this.addEventListener('issue-source', 'change', (e: Event) => {
 			const value = (<HTMLInputElement>e.target).value;
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const problemSourceHelpText = this.getElementById('problem-source-help-text')!;
 			if (value === '') {
 				this.issueReporterModel.update({ fileOnExtension: undefined });
@@ -369,6 +678,7 @@ export class BaseIssueReporterService extends Disposable {
 				hide(problemSourceHelpText);
 			}
 
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const descriptionTextArea = <HTMLInputElement>this.getElementById('issue-title');
 			if (value === IssueSource.VSCode) {
 				descriptionTextArea.placeholder = localize('vscodePlaceholder', "E.g Workbench is missing problems panel");
@@ -392,6 +702,7 @@ export class BaseIssueReporterService extends Disposable {
 			this.issueReporterModel.update({ fileOnExtension, fileOnMarketplace, fileOnProduct });
 			this.render();
 
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const title = (<HTMLInputElement>this.getElementById('issue-title')).value;
 			this.searchIssues(title, fileOnExtension, fileOnMarketplace);
 		});
@@ -400,14 +711,15 @@ export class BaseIssueReporterService extends Disposable {
 			const issueDescription = (<HTMLInputElement>e.target).value;
 			this.issueReporterModel.update({ issueDescription });
 
-			// Only search for extension issues on title change
-			if (this.issueReporterModel.fileOnExtension() === false) {
+			if (this.issueReporterModel.fileOnExtension() === false && !this.issueReporterModel.getData().fileOnMarketplace) {
+				// eslint-disable-next-line eslint-js/no-restricted-syntax
 				const title = (<HTMLInputElement>this.getElementById('issue-title')).value;
 				this.searchVSCodeIssues(title, issueDescription);
 			}
 		});
 
 		this.addEventListener('issue-title', 'input', _ => {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const titleElement = this.getElementById('issue-title') as HTMLInputElement;
 			if (titleElement) {
 				const title = titleElement.value;
@@ -417,6 +729,7 @@ export class BaseIssueReporterService extends Disposable {
 
 		this.addEventListener('issue-title', 'input', (e: Event) => {
 			const title = (<HTMLInputElement>e.target).value;
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const lengthValidationMessage = this.getElementById('issue-title-length-validation-error');
 			const issueUrl = this.getIssueUrl();
 			if (title && this.getIssueUrlWithTitle(title, issueUrl).length > MAX_URL_LENGTH) {
@@ -424,6 +737,7 @@ export class BaseIssueReporterService extends Disposable {
 			} else {
 				hide(lengthValidationMessage);
 			}
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const issueSource = this.getElementById<HTMLSelectElement>('issue-source');
 			if (!issueSource || issueSource.value === '') {
 				return;
@@ -433,11 +747,7 @@ export class BaseIssueReporterService extends Disposable {
 			this.searchIssues(title, fileOnExtension, fileOnMarketplace);
 		});
 
-		this._register(this.previewButton.onDidClick(async () => {
-			this.delayedSubmit.trigger(async () => {
-				this.createIssue();
-			});
-		}));
+		// We handle clicks in the dropdown actions now
 
 		this.addEventListener('disableExtensions', 'click', () => {
 			this.issueFormService.reloadWithExtensionsDisabled();
@@ -445,7 +755,7 @@ export class BaseIssueReporterService extends Disposable {
 
 		this.addEventListener('extensionBugsLink', 'click', (e: Event) => {
 			const url = (<HTMLElement>e.target).innerText;
-			windowOpenNoOpener(url);
+			this.openLink(url);
 		});
 
 		this.addEventListener('disableExtensions', 'keydown', (e: Event) => {
@@ -460,8 +770,13 @@ export class BaseIssueReporterService extends Disposable {
 			// Cmd/Ctrl+Enter previews issue and closes window
 			if (cmdOrCtrlKey && e.key === 'Enter') {
 				this.delayedSubmit.trigger(async () => {
-					if (await this.createIssue()) {
-						this.close();
+					this.setSubmittingState(true);
+					try {
+						if (await this.createIssue()) {
+							this.close();
+						}
+					} finally {
+						this.setSubmittingState(false);
 					}
 				});
 			}
@@ -471,6 +786,7 @@ export class BaseIssueReporterService extends Disposable {
 				e.stopPropagation();
 				e.preventDefault();
 
+				// eslint-disable-next-line eslint-js/no-restricted-syntax
 				const issueTitle = (<HTMLInputElement>this.getElementById('issue-title'))!.value;
 				const { issueDescription } = this.issueReporterModel.getData();
 				if (!this.hasBeenSubmitted && (issueTitle || issueDescription)) {
@@ -491,6 +807,14 @@ export class BaseIssueReporterService extends Disposable {
 				}
 			}
 		};
+
+		// Handle the guidance link specifically to use openerService
+		this.addEventListener('review-guidance-help-text', 'click', (e: Event) => {
+			const target = e.target as HTMLElement;
+			if (target.tagName === 'A' && target.getAttribute('target') === '_blank') {
+				this.openLink(<MouseEvent>e);
+			}
+		});
 	}
 
 	public updatePerformanceInfo(info: Partial<IssueReporterData>) {
@@ -500,53 +824,7 @@ export class BaseIssueReporterService extends Disposable {
 		const state = this.issueReporterModel.getData();
 		this.updateProcessInfo(state);
 		this.updateWorkspaceInfo(state);
-		this.updatePreviewButtonState();
-	}
-
-	public updatePreviewButtonState() {
-
-		if (!this.acknowledged && this.needsUpdate) {
-			this.previewButton.label = localize('acknowledge', "Confirm Version Acknowledgement");
-			this.previewButton.enabled = false;
-		} else if (this.isPreviewEnabled()) {
-			if (this.data.githubAccessToken) {
-				this.previewButton.label = localize('createOnGitHub', "Create on GitHub");
-			} else {
-				this.previewButton.label = localize('previewOnGitHub', "Preview on GitHub");
-			}
-			this.previewButton.enabled = true;
-		} else {
-			this.previewButton.enabled = false;
-			this.previewButton.label = localize('loadingData', "Loading data...");
-		}
-
-		const issueRepoName = this.getElementById('show-repo-name')! as HTMLAnchorElement;
-		const selectedExtension = this.issueReporterModel.getData().selectedExtension;
-		if (selectedExtension && selectedExtension.uri) {
-			const urlString = URI.revive(selectedExtension.uri).toString();
-			issueRepoName.href = urlString;
-			issueRepoName.addEventListener('click', (e) => this.openLink(e));
-			issueRepoName.addEventListener('auxclick', (e) => this.openLink(<MouseEvent>e));
-			const gitHubInfo = this.parseGitHubUrl(urlString);
-			issueRepoName.textContent = gitHubInfo ? gitHubInfo.owner + '/' + gitHubInfo.repositoryName : urlString;
-			Object.assign(issueRepoName.style, {
-				alignSelf: 'flex-end',
-				display: 'block',
-				fontSize: '13px',
-				marginBottom: '10px',
-				padding: '4px 0px',
-				textDecoration: 'none',
-				width: 'auto'
-			});
-			show(issueRepoName);
-		} else {
-			// clear styles
-			issueRepoName.removeAttribute('style');
-			hide(issueRepoName);
-		}
-
-		// Initial check when first opened.
-		this.getExtensionGitHubUrl();
+		this.updateButtonStates();
 	}
 
 	private isPreviewEnabled() {
@@ -588,14 +866,17 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	public searchVSCodeIssues(title: string, issueDescription?: string): void {
+		this.clearSearchResults();
 		if (title) {
-			this.searchDuplicates(title, issueDescription);
-		} else {
-			this.clearSearchResults();
+			this.searchDuplicates(title, issueDescription, this.similarIssueSearchGeneration);
 		}
 	}
 
 	public searchIssues(title: string, fileOnExtension: boolean | undefined, fileOnMarketplace: boolean | undefined): void {
+		this.clearSearchResults();
+		if (!title) {
+			return;
+		}
 		if (fileOnExtension) {
 			return this.searchExtensionIssues(title);
 		}
@@ -605,7 +886,7 @@ export class BaseIssueReporterService extends Disposable {
 		}
 
 		const description = this.issueReporterModel.getData().issueDescription;
-		this.searchVSCodeIssues(title, description);
+		this.searchDuplicates(title, description, this.similarIssueSearchGeneration);
 	}
 
 	private searchExtensionIssues(title: string): void {
@@ -614,7 +895,7 @@ export class BaseIssueReporterService extends Disposable {
 			const matches = /^https?:\/\/github\.com\/(.*)/.exec(url);
 			if (matches && matches.length) {
 				const repo = matches[1];
-				return this.searchGitHub(repo, title);
+				return this.searchGitHub(repo, title, this.similarIssueSearchGeneration);
 			}
 
 			// If the extension has no repository, display empty search results
@@ -632,7 +913,7 @@ export class BaseIssueReporterService extends Disposable {
 		if (title) {
 			const gitHubInfo = this.parseGitHubUrl(this.product.reportMarketplaceIssueUrl!);
 			if (gitHubInfo) {
-				return this.searchGitHub(`${gitHubInfo.owner}/${gitHubInfo.repositoryName}`, title);
+				return this.searchGitHub(`${gitHubInfo.owner}/${gitHubInfo.repositoryName}`, title, this.similarIssueSearchGeneration);
 			}
 		}
 	}
@@ -642,32 +923,48 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	public clearSearchResults(): void {
+		this.similarIssueSearchGeneration++;
+		this.similarIssueSearch.clear();
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const similarIssues = this.getElementById('similar-issues')!;
 		similarIssues.innerText = '';
 		this.numberOfSearchResultsDisplayed = 0;
 	}
 
 	@debounce(300)
-	private searchGitHub(repo: string, title: string): void {
-		const query = `is:issue+repo:${repo}+${title}`;
+	private searchGitHub(repo: string, title: string, generation: number): void {
+		if (this._store.isDisposed || generation !== this.similarIssueSearchGeneration) {
+			return;
+		}
+		const controller = new CancellationTokenSource();
+		this.similarIssueSearch.value = toDisposable(() => controller.dispose(true));
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const similarIssues = this.getElementById('similar-issues')!;
 
-		fetch(`https://api.github.com/search/issues?q=${query}`).then((response) => {
-			response.json().then(result => {
+		void this.issueFormService.searchGitHubIssues(repo, title, controller.token).then(results => {
+			if (!controller.token.isCancellationRequested) {
 				similarIssues.innerText = '';
-				if (result && result.items) {
-					this.displaySearchResults(result.items);
-				}
-			}).catch(_ => {
-				console.warn('Timeout or query limit exceeded');
-			});
-		}).catch(_ => {
-			console.warn('Error fetching GitHub issues');
+				this.displaySearchResults(results);
+			}
+		}).catch(error => {
+			if (!controller.token.isCancellationRequested) {
+				this.logService.warn('[IssueReporter] Error fetching GitHub issues', error);
+			}
 		});
 	}
 
 	@debounce(300)
-	private searchDuplicates(title: string, body?: string): void {
+	private searchDuplicates(title: string, body: string | undefined, generation: number): void {
+		if (this._store.isDisposed || generation !== this.similarIssueSearchGeneration) {
+			return;
+		}
+		const lifetime = new DisposableStore();
+		const source = new CancellationTokenSource();
+		this.similarIssueSearch.value = toDisposable(() => {
+			source.dispose(true);
+			lifetime.dispose();
+		});
+		const token = source.token;
 		const url = 'https://vscode-probot.westus.cloudapp.azure.com:7890/duplicate_candidates';
 		const init = {
 			method: 'POST',
@@ -677,27 +974,30 @@ export class BaseIssueReporterService extends Disposable {
 			}),
 			headers: new Headers({
 				'Content-Type': 'application/json'
-			})
+			}),
 		};
 
-		fetch(url, init).then((response) => {
-			response.json().then(result => {
-				this.clearSearchResults();
-
-				if (result && result.candidates) {
-					this.displaySearchResults(result.candidates);
-				} else {
-					throw new Error('Unexpected response, no candidates property');
-				}
-			}).catch(_ => {
-				// Ignore
-			});
-		}).catch(_ => {
-			// Ignore
+		void createCancellableFetch(this.fetcher)(url, init, token, lifetime).then(async response => {
+			const result: { candidates?: readonly ISimilarIssue[] } | null = await response.json();
+			if (token.isCancellationRequested) {
+				return;
+			}
+			if (!result || !Array.isArray(result.candidates)) {
+				throw new Error('Unexpected response, no candidates property');
+			}
+			this.displaySearchResults(result.candidates);
+		}).catch(error => {
+			if (!token.isCancellationRequested) {
+				this.logService.warn('[IssueReporter] Error fetching duplicate issues', error);
+			}
+		}).finally(() => {
+			lifetime.dispose();
+			source.dispose();
 		});
 	}
 
-	private displaySearchResults(results: SearchResult[]) {
+	private displaySearchResults(results: readonly ISimilarIssue[]) {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const similarIssues = this.getElementById('similar-issues')!;
 		if (results.length) {
 			const issues = $('div.issues-container');
@@ -744,6 +1044,7 @@ export class BaseIssueReporterService extends Disposable {
 	private setUpTypes(): void {
 		const makeOption = (issueType: IssueType, description: string) => $('option', { 'value': issueType.valueOf() }, escape(description));
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const typeSelect = this.getElementById('issue-type')! as HTMLSelectElement;
 		const { issueType } = this.issueReporterModel.getData();
 		reset(typeSelect,
@@ -767,6 +1068,7 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	public setSourceOptions(): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const sourceSelect = this.getElementById('issue-source')! as HTMLSelectElement;
 		const { issueType, fileOnExtension, selectedExtension, fileOnMarketplace, fileOnProduct } = this.issueReporterModel.getData();
 		let selected = sourceSelect.selectedIndex;
@@ -798,6 +1100,7 @@ export class BaseIssueReporterService extends Disposable {
 			sourceSelect.selectedIndex = selected;
 		} else {
 			sourceSelect.selectedIndex = 0;
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			hide(this.getElementById('problem-source-help-text'));
 		}
 	}
@@ -805,22 +1108,37 @@ export class BaseIssueReporterService extends Disposable {
 	public async renderBlocks(): Promise<void> {
 		// Depending on Issue Type, we render different blocks and text
 		const { issueType, fileOnExtension, fileOnMarketplace, selectedExtension } = this.issueReporterModel.getData();
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const blockContainer = this.getElementById('block-container');
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const systemBlock = this.window.document.querySelector('.block-system');
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const processBlock = this.window.document.querySelector('.block-process');
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const workspaceBlock = this.window.document.querySelector('.block-workspace');
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionsBlock = this.window.document.querySelector('.block-extensions');
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const experimentsBlock = this.window.document.querySelector('.block-experiments');
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionDataBlock = this.window.document.querySelector('.block-extension-data');
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const problemSource = this.getElementById('problem-source')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const descriptionTitle = this.getElementById('issue-description-label')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const descriptionSubtitle = this.getElementById('issue-description-subtitle')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionSelector = this.getElementById('extension-selection')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const downloadExtensionDataLink = <HTMLAnchorElement>this.getElementById('extension-data-download')!;
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const titleTextArea = this.getElementById('issue-title-container')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const descriptionTextArea = this.getElementById('description')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionDataTextArea = this.getElementById('extension-data')!;
 
 		// Hide all by default
@@ -874,7 +1192,7 @@ export class BaseIssueReporterService extends Disposable {
 			hide(descriptionTextArea);
 			reset(descriptionTitle, localize('handlesIssuesElsewhere', "This extension handles issues outside of VS Code"));
 			reset(descriptionSubtitle, localize('elsewhereDescription', "The '{0}' extension prefers to use an external issue reporter. To be taken to that issue reporting experience, click the button below.", selectedExtension.displayName));
-			this.previewButton.label = localize('openIssueReporter', "Open External Issue Reporter");
+			this.publicGithubButton.label = localize('openIssueReporter', "Open External Issue Reporter");
 			return;
 		}
 
@@ -933,8 +1251,11 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	public validateInput(inputId: string): boolean {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const inputElement = (<HTMLInputElement>this.getElementById(inputId));
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const inputValidationMessage = this.getElementById(`${inputId}-empty-error`);
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const descriptionShortMessage = this.getElementById(`description-short-error`);
 		if (inputId === 'description' && this.nonGitHubIssueUrl && this.data.extensionId) {
 			return true;
@@ -972,36 +1293,35 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	public async submitToGitHub(issueTitle: string, issueBody: string, gitHubDetails: { owner: string; repositoryName: string }): Promise<boolean> {
-		const url = `https://api.github.com/repos/${gitHubDetails.owner}/${gitHubDetails.repositoryName}/issues`;
-		const init = {
-			method: 'POST',
-			body: JSON.stringify({
-				title: issueTitle,
-				body: issueBody
-			}),
-			headers: new Headers({
-				'Content-Type': 'application/json',
-				'Authorization': `Bearer ${this.data.githubAccessToken}`,
-				'User-Agent': 'request'
-			})
-		};
-
-		const response = await fetch(url, init);
-		if (!response.ok) {
-			console.error('Invalid GitHub URL provided.');
-			return false;
+		const authorization = this.data.githubAuthorization;
+		let issueUrl: string;
+		try {
+			const sessions = await withGitHubCredentialDeadline(this._disposeToken, () => this.authenticationService.getSessions('github', [], { silent: true }, true));
+			const session = authorization && sessions.find(session => isEqualAuthorization(authorization, toGitHubAuthorizationContext('github', session)));
+			if (!session) {
+				throw new GitHubRequestError(localize('issueReporter.githubSessionUnavailable', "The GitHub session selected for this issue report is no longer available. Sign in again or preview the report on GitHub."), 'authentication');
+			}
+			issueUrl = await this.issueFormService.createGitHubIssue('github', session, { owner: gitHubDetails.owner, repo: gitHubDetails.repositoryName }, { title: issueTitle, body: issueBody }, this._disposeToken);
+			CancellationToken.throwIfCanceled(this._disposeToken);
+		} catch (error) {
+			CancellationToken.throwIfCanceled(this._disposeToken);
+			if (!isCancellationError(error)) {
+				this.logService.error('[IssueReporter] Failed to create GitHub issue', error);
+			}
+			if (error instanceof GitHubRequestError && error.statusCode !== undefined && error.statusCode >= 400) {
+				return false;
+			}
+			throw error;
 		}
-		const result = await response.json();
-		mainWindow.open(result.html_url, '_blank');
+		await this.openLink(issueUrl);
 		this.close();
 		return true;
 	}
 
-	public async createIssue(): Promise<boolean> {
+	public async createIssue(shouldCreate?: boolean, privateUri?: boolean): Promise<boolean> {
 		const selectedExtension = this.issueReporterModel.getData().selectedExtension;
-		const hasUri = this.nonGitHubIssueUrl;
 		// Short circuit if the extension provides a custom issue handler
-		if (hasUri) {
+		if (this.nonGitHubIssueUrl) {
 			const url = this.getExtensionBugsUrl();
 			if (url) {
 				this.hasBeenSubmitted = true;
@@ -1012,6 +1332,7 @@ export class BaseIssueReporterService extends Disposable {
 		if (!this.validateInputs()) {
 			// If inputs are invalid, set focus to the first one and add listeners on them
 			// to detect further changes
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const invalidInput = this.window.document.getElementsByClassName('invalid-input');
 			if (invalidInput.length) {
 				(<HTMLInputElement>invalidInput[0]).focus();
@@ -1040,25 +1361,26 @@ export class BaseIssueReporterService extends Disposable {
 
 		this.hasBeenSubmitted = true;
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const issueTitle = (<HTMLInputElement>this.getElementById('issue-title')).value;
 		const issueBody = this.issueReporterModel.serialize();
 
-		let issueUrl = this.getIssueUrl();
+		let issueUrl = privateUri ? this.getPrivateIssueUrl() : this.getIssueUrl();
 		if (!issueUrl) {
-			console.error('No issue url found');
+			console.error(`No ${privateUri ? 'private ' : ''}issue url found`);
 			return false;
 		}
-
 		if (selectedExtension?.uri) {
 			const uri = URI.revive(selectedExtension.uri);
 			issueUrl = uri.toString();
 		}
 
 		const gitHubDetails = this.parseGitHubUrl(issueUrl);
-		if (this.data.githubAccessToken && gitHubDetails) {
+		if (this.data.githubAccessToken && gitHubDetails && shouldCreate) {
 			return this.submitToGitHub(issueTitle, issueBody, gitHubDetails);
 		}
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const baseUrl = this.getIssueUrlWithTitle((<HTMLInputElement>this.getElementById('issue-title')).value, issueUrl);
 		let url = baseUrl + `&body=${encodeURIComponent(issueBody)}`;
 
@@ -1074,7 +1396,7 @@ export class BaseIssueReporterService extends Disposable {
 			}
 		}
 
-		this.window.open(url, '_blank');
+		await this.openLink(url);
 
 		return true;
 	}
@@ -1112,6 +1434,12 @@ export class BaseIssueReporterService extends Disposable {
 			: this.issueReporterModel.getData().fileOnMarketplace
 				? this.product.reportMarketplaceIssueUrl!
 				: this.product.reportIssueUrl!;
+	}
+
+	// for when command 'workbench.action.openIssueReporter' passes along a
+	// `privateUri` UriComponents value
+	public getPrivateIssueUrl(): string | undefined {
+		return URI.revive(this.data.privateUri)?.toString();
 	}
 
 	public parseGitHubUrl(url: string): undefined | { repositoryName: string; owner: string } {
@@ -1164,6 +1492,7 @@ export class BaseIssueReporterService extends Disposable {
 		this.data.issueBody = this.data.issueBody || '';
 		this.data.data = undefined;
 		this.data.uri = undefined;
+		this.data.privateUri = undefined;
 	}
 
 	public async updateExtensionStatus(extension: IssueReporterExtensionData) {
@@ -1172,6 +1501,7 @@ export class BaseIssueReporterService extends Disposable {
 		// uses this.configuuration.data to ensure that data is coming from `openReporter` command.
 		const template = this.data.issueBody;
 		if (template) {
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const descriptionTextArea = this.getElementById('description')!;
 			const descriptionText = (descriptionTextArea as HTMLTextAreaElement).value;
 			if (descriptionText === '' || !descriptionText.includes(template.toString())) {
@@ -1185,6 +1515,7 @@ export class BaseIssueReporterService extends Disposable {
 		if (data) {
 			this.issueReporterModel.update({ extensionData: data });
 			extension.data = data;
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const extensionDataBlock = this.window.document.querySelector('.block-extension-data')!;
 			show(extensionDataBlock);
 			this.renderBlocks();
@@ -1197,22 +1528,25 @@ export class BaseIssueReporterService extends Disposable {
 		}
 
 		this.validateSelectedExtension();
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const title = (<HTMLInputElement>this.getElementById('issue-title')).value;
 		this.searchExtensionIssues(title);
 
-		this.updatePreviewButtonState();
+		this.updateButtonStates();
 		this.renderBlocks();
 	}
 
 	public validateSelectedExtension(): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionValidationMessage = this.getElementById('extension-selection-validation-error')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionValidationNoUrlsMessage = this.getElementById('extension-selection-validation-error-no-url')!;
 		hide(extensionValidationMessage);
 		hide(extensionValidationNoUrlsMessage);
 
 		const extension = this.issueReporterModel.getData().selectedExtension;
 		if (!extension) {
-			this.previewButton.enabled = true;
+			this.publicGithubButton.enabled = true;
 			return;
 		}
 
@@ -1222,10 +1556,10 @@ export class BaseIssueReporterService extends Disposable {
 
 		const hasValidGitHubUrl = this.getExtensionGitHubUrl();
 		if (hasValidGitHubUrl) {
-			this.previewButton.enabled = true;
+			this.publicGithubButton.enabled = true;
 		} else {
 			this.setExtensionValidationMessage();
-			this.previewButton.enabled = false;
+			this.publicGithubButton.enabled = false;
 		}
 	}
 
@@ -1233,14 +1567,17 @@ export class BaseIssueReporterService extends Disposable {
 		// Show loading
 		this.openReporter = true;
 		this.loadingExtensionData = true;
-		this.updatePreviewButtonState();
+		this.updateButtonStates();
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionDataCaption = this.getElementById('extension-id')!;
 		hide(extensionDataCaption);
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionDataCaption2 = Array.from(this.window.document.querySelectorAll('.ext-parens'));
 		extensionDataCaption2.forEach(extensionDataCaption2 => hide(extensionDataCaption2));
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const showLoading = this.getElementById('ext-loading')!;
 		show(showLoading);
 		while (showLoading.firstChild) {
@@ -1254,14 +1591,17 @@ export class BaseIssueReporterService extends Disposable {
 	public removeLoading(element: HTMLElement, fromReporter: boolean = false) {
 		this.openReporter = fromReporter;
 		this.loadingExtensionData = false;
-		this.updatePreviewButtonState();
+		this.updateButtonStates();
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionDataCaption = this.getElementById('extension-id')!;
 		show(extensionDataCaption);
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionDataCaption2 = Array.from(this.window.document.querySelectorAll('.ext-parens'));
 		extensionDataCaption2.forEach(extensionDataCaption2 => show(extensionDataCaption2));
 
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const hideLoading = this.getElementById('ext-loading')!;
 		hide(hideLoading);
 		if (hideLoading.firstChild) {
@@ -1271,11 +1611,14 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	private setExtensionValidationMessage(): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionValidationMessage = this.getElementById('extension-selection-validation-error')!;
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const extensionValidationNoUrlsMessage = this.getElementById('extension-selection-validation-error-no-url')!;
 		const bugsUrl = this.getExtensionBugsUrl();
 		if (bugsUrl) {
 			show(extensionValidationMessage);
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const link = this.getElementById('extensionBugsLink')!;
 			link.textContent = bugsUrl;
 			return;
@@ -1284,6 +1627,7 @@ export class BaseIssueReporterService extends Disposable {
 		const extensionUrl = this.getExtensionRepositoryUrl();
 		if (extensionUrl) {
 			show(extensionValidationMessage);
+			// eslint-disable-next-line eslint-js/no-restricted-syntax
 			const link = this.getElementById('extensionBugsLink');
 			link!.textContent = extensionUrl;
 			return;
@@ -1293,6 +1637,7 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	private updateProcessInfo(state: IssueReporterModelData) {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const target = this.window.document.querySelector('.block-process .block-info') as HTMLElement;
 		if (target) {
 			reset(target, $('code', undefined, state.processInfo ?? ''));
@@ -1300,10 +1645,12 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	private updateWorkspaceInfo(state: IssueReporterModelData) {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		this.window.document.querySelector('.block-workspace .block-info code')!.textContent = '\n' + state.workspaceInfo;
 	}
 
 	public updateExtensionTable(extensions: IssueReporterExtensionData[], numThemeExtensions: number): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const target = this.window.document.querySelector<HTMLElement>('.block-extensions .block-info');
 		if (target) {
 			if (this.disableExtensions) {
@@ -1338,16 +1685,24 @@ export class BaseIssueReporterService extends Disposable {
 		);
 	}
 
-	private openLink(event: MouseEvent): void {
-		event.preventDefault();
-		event.stopPropagation();
-		// Exclude right click
-		if (event.which < 3) {
-			windowOpenNoOpener((<HTMLAnchorElement>event.target).href);
+	private async openLink(eventOrUrl: MouseEvent | string): Promise<void> {
+		if (typeof eventOrUrl === 'string') {
+			// Direct URL call
+			await this.openerService.open(eventOrUrl, { openExternal: true });
+		} else {
+			// MouseEvent call
+			const event = eventOrUrl;
+			event.preventDefault();
+			event.stopPropagation();
+			// Exclude right click
+			if (event.which < 3) {
+				await this.openerService.open((<HTMLAnchorElement>event.target).href, { openExternal: true });
+			}
 		}
 	}
 
 	public getElementById<T extends HTMLElement = HTMLElement>(elementId: string): T | undefined {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const element = this.window.document.getElementById(elementId) as T | undefined;
 		if (element) {
 			return element;
@@ -1357,6 +1712,7 @@ export class BaseIssueReporterService extends Disposable {
 	}
 
 	public addEventListener(elementId: string, eventType: string, handler: (event: Event) => void): void {
+		// eslint-disable-next-line eslint-js/no-restricted-syntax
 		const element = this.getElementById(elementId);
 		element?.addEventListener(eventType, handler);
 	}

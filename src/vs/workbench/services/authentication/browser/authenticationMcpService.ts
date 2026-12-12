@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable, DisposableStore, dispose, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { scopesMatch } from '../../../../base/common/oauth.js';
 import * as nls from '../../../../nls.js';
 import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
@@ -15,8 +16,9 @@ import { IStorageService, StorageScope, StorageTarget } from '../../../../platfo
 import { IActivityService, NumberBadge } from '../../activity/common/activity.js';
 import { IAuthenticationMcpAccessService } from './authenticationMcpAccessService.js';
 import { IAuthenticationMcpUsageService } from './authenticationMcpUsageService.js';
-import { AuthenticationSession, IAuthenticationProvider, IAuthenticationService, AuthenticationSessionAccount } from '../common/authentication.js';
+import { AuthenticationSession, IAuthenticationProvider, IAuthenticationService, AuthenticationSessionAccount, IAuthenticationProviderSessionOptions } from '../common/authentication.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
+import { CancellationError } from '../../../../base/common/errors.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 
@@ -43,7 +45,7 @@ export interface IAuthenticationMcpService {
 	 * * A session preference is changed (because it's deprecated)
 	 * * A session preference is removed (because it's deprecated)
 	 */
-	onDidChangeAccountPreference: Event<{ mcpServerIds: string[]; providerId: string }>;
+	readonly onDidChangeAccountPreference: Event<{ mcpServerIds: string[]; providerId: string }>;
 	/**
 	 * Returns the accountName (also known as account.label) to pair with `IAuthenticationMCPServerAccessService` to get the account preference
 	 * @param providerId The authentication provider id
@@ -85,7 +87,7 @@ export interface IAuthenticationMcpService {
 	 * @param scopes
 	 */
 	removeSessionPreference(providerId: string, mcpServerId: string, scopes: string[]): void;
-	selectSession(providerId: string, mcpServerId: string, mcpServerName: string, scopes: string[], possibleSessions: readonly AuthenticationSession[]): Promise<AuthenticationSession>;
+	selectSession(providerId: string, mcpServerId: string, mcpServerName: string, scopes: string[], possibleSessions: readonly AuthenticationSession[], options?: IAuthenticationProviderSessionOptions): Promise<AuthenticationSession>;
 	requestSessionAccess(providerId: string, mcpServerId: string, mcpServerName: string, scopes: string[], possibleSessions: readonly AuthenticationSession[]): void;
 	requestNewSession(providerId: string, scopes: string[], mcpServerId: string, mcpServerName: string): Promise<void>;
 }
@@ -150,7 +152,11 @@ export class AuthenticationMcpService extends Disposable implements IAuthenticat
 		}
 
 		Object.keys(existingRequestsForProvider).forEach(requestedScopes => {
-			if (addedSessions.some(session => session.scopes.slice().join(SCOPESLIST_SEPARATOR) === requestedScopes)) {
+			// Parse the requested scopes from the stored key
+			const requestedScopesArray = requestedScopes.split(SCOPESLIST_SEPARATOR);
+
+			// Check if any added session has matching scopes (order-independent)
+			if (addedSessions.some(session => scopesMatch(session.scopes, requestedScopesArray))) {
 				const sessionRequest = existingRequestsForProvider[requestedScopes];
 				sessionRequest?.disposables.forEach(item => item.dispose());
 
@@ -334,7 +340,7 @@ export class AuthenticationMcpService extends Disposable implements IAuthenticat
 	/**
 	 * This function should be used only when there are sessions to disambiguate.
 	 */
-	async selectSession(providerId: string, mcpServerId: string, mcpServerName: string, scopes: string[], availableSessions: AuthenticationSession[]): Promise<AuthenticationSession> {
+	async selectSession(providerId: string, mcpServerId: string, mcpServerName: string, scopes: string[], availableSessions: readonly AuthenticationSession[], options: IAuthenticationProviderSessionOptions = {}): Promise<AuthenticationSession> {
 		const allAccounts = await this._authenticationService.getAccounts(providerId);
 		if (!allAccounts.length) {
 			throw new Error('No accounts available');
@@ -380,7 +386,7 @@ export class AuthenticationMcpService extends Disposable implements IAuthenticat
 				if (!session) {
 					const account = quickPick.selectedItems[0].account;
 					try {
-						session = await this._authenticationService.createSession(providerId, scopes, { account });
+						session = await this._authenticationService.createSession(providerId, scopes, { ...options, account });
 					} catch (e) {
 						reject(e);
 						return;
@@ -397,7 +403,7 @@ export class AuthenticationMcpService extends Disposable implements IAuthenticat
 
 			disposables.add(quickPick.onDidHide(_ => {
 				if (!quickPick.selectedItems[0]) {
-					reject('User did not consent to account access');
+					reject(new CancellationError());
 				}
 				disposables.dispose();
 			}));

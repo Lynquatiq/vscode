@@ -7,6 +7,19 @@ declare module 'vscode' {
 
 	// TODO - @lramos15 - Issue link
 
+	export enum LanguageModelChatApiType {
+		ChatCompletions = 1,
+		Responses = 2,
+		Messages = 3
+	}
+
+	export interface LanguageModelChatCapabilities {
+		/** The provider's request protocol, used to determine which reasoning blocks can be replayed. Omit when unknown. */
+		readonly apiType?: LanguageModelChatApiType;
+		/** Whether a Messages API model accepts adaptive thinking, including thinking from earlier user turns. */
+		readonly adaptiveThinking?: boolean;
+	}
+
 	export interface LanguageModelChat {
 		/**
 		 * The capabilities of the language model.
@@ -20,6 +33,15 @@ declare module 'vscode' {
 			 * Whether the language model supports image to text. This means it can take an image as input and produce a text response.
 			 */
 			readonly supportsImageToText: boolean;
+
+			/**
+			 * The tools the model prefers for making file edits. See {@link LanguageModelChatCapabilities.editTools}.
+			 */
+			readonly editToolsHint?: readonly string[];
+			/** The provider's request protocol, or undefined when it has not been declared. */
+			readonly apiType?: LanguageModelChatApiType;
+			/** Whether this Messages API model supports adaptive thinking. */
+			readonly supportsAdaptiveThinking?: boolean;
 		};
 	}
 }

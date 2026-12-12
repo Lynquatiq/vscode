@@ -6,13 +6,14 @@
 import { ok } from '../../../base/common/assert.js';
 import { Schemas } from '../../../base/common/network.js';
 import { regExpLeadsToEndlessLoop } from '../../../base/common/strings.js';
-import { URI } from '../../../base/common/uri.js';
+import { URI, UriComponents } from '../../../base/common/uri.js';
 import { MirrorTextModel } from '../../../editor/common/model/mirrorTextModel.js';
 import { ensureValidWordDefinition, getWordAtText } from '../../../editor/common/core/wordHelper.js';
-import { MainThreadDocumentsShape } from './extHost.protocol.js';
-import { EndOfLine, Position, Range } from './extHostTypes.js';
 import type * as vscode from 'vscode';
 import { equals } from '../../../base/common/arrays.js';
+import { EndOfLine } from './extHostTypes/textEdit.js';
+import { Position } from './extHostTypes/position.js';
+import { Range } from './extHostTypes/range.js';
 
 const _languageId2WordDefinition = new Map<string, RegExp>();
 export function setWordDefinitionFor(languageId: string, wordDefinition: RegExp | undefined): void {
@@ -27,17 +28,23 @@ function getWordDefinitionFor(languageId: string): RegExp | undefined {
 	return _languageId2WordDefinition.get(languageId);
 }
 
+export interface IExtHostDocumentSaveDelegate {
+	$trySaveDocument(uri: UriComponents): Promise<boolean>;
+}
+
 export class ExtHostDocumentData extends MirrorTextModel {
 
 	private _document?: vscode.TextDocument;
 	private _isDisposed: boolean = false;
 
 	constructor(
-		private readonly _proxy: MainThreadDocumentsShape,
+		private readonly _proxy: IExtHostDocumentSaveDelegate,
 		uri: URI, lines: string[], eol: string, versionId: number,
 		private _languageId: string,
 		private _isDirty: boolean,
-		private _encoding: string
+		private _encoding: string,
+		private readonly _strictInstanceofChecks = true, // used for code reuse
+		private _isReadonly: boolean = false
 	) {
 		super(uri, lines, eol, versionId);
 	}
@@ -67,6 +74,7 @@ export class ExtHostDocumentData extends MirrorTextModel {
 				get version() { return that._versionId; },
 				get isClosed() { return that._isDisposed; },
 				get isDirty() { return that._isDirty; },
+				get isReadonly() { return that._isReadonly; },
 				get encoding() { return that._encoding; },
 				save() { return that._save(); },
 				getText(range?) { return range ? that._getTextInRange(range) : that.getText(); },
@@ -94,6 +102,11 @@ export class ExtHostDocumentData extends MirrorTextModel {
 	_acceptIsDirty(isDirty: boolean): void {
 		ok(!this._isDisposed);
 		this._isDirty = isDirty;
+	}
+
+	_acceptIsReadonly(isReadonly: boolean): void {
+		ok(!this._isDisposed);
+		this._isReadonly = isReadonly;
 	}
 
 	_acceptEncoding(encoding: string): void {
@@ -140,6 +153,8 @@ export class ExtHostDocumentData extends MirrorTextModel {
 			line = lineOrPosition.line;
 		} else if (typeof lineOrPosition === 'number') {
 			line = lineOrPosition;
+		} else if (!this._strictInstanceofChecks && Position.isPosition(lineOrPosition)) {
+			line = lineOrPosition.line;
 		}
 
 		if (typeof line !== 'number' || line < 0 || line >= this._lines.length || Math.floor(line) !== line) {
@@ -171,8 +186,14 @@ export class ExtHostDocumentData extends MirrorTextModel {
 	// ---- range math
 
 	private _validateRange(range: vscode.Range): vscode.Range {
-		if (!(range instanceof Range)) {
-			throw new Error('Invalid argument');
+		if (this._strictInstanceofChecks) {
+			if (!(range instanceof Range)) {
+				throw new Error('Invalid argument');
+			}
+		} else {
+			if (!Range.isRange(range)) {
+				throw new Error('Invalid argument');
+			}
 		}
 
 		const start = this._validatePosition(range.start);
@@ -185,8 +206,14 @@ export class ExtHostDocumentData extends MirrorTextModel {
 	}
 
 	private _validatePosition(position: vscode.Position): vscode.Position {
-		if (!(position instanceof Position)) {
-			throw new Error('Invalid argument');
+		if (this._strictInstanceofChecks) {
+			if (!(position instanceof Position)) {
+				throw new Error('Invalid argument');
+			}
+		} else {
+			if (!Position.isPosition(position)) {
+				throw new Error('Invalid argument');
+			}
 		}
 
 		if (this._lines.length === 0) {

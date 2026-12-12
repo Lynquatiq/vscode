@@ -16,25 +16,24 @@ import { ILabelService } from '../../../../platform/label/common/label.js';
 import { extensionButtonProminentBackground, ExtensionStatusAction } from './extensionsActions.js';
 import { IThemeService, registerThemingParticipant } from '../../../../platform/theme/common/themeService.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
-import { EXTENSION_BADGE_REMOTE_BACKGROUND, EXTENSION_BADGE_REMOTE_FOREGROUND } from '../../../common/theme.js';
+import { EXTENSION_BADGE_BACKGROUND, EXTENSION_BADGE_FOREGROUND } from '../../../common/theme.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { CountBadge } from '../../../../base/browser/ui/countBadge/countBadge.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IUserDataSyncEnablementService } from '../../../../platform/userDataSync/common/userDataSync.js';
-import { activationTimeIcon, errorIcon, infoIcon, installCountIcon, preReleaseIcon, privateExtensionIcon, ratingIcon, remoteIcon, sponsorIcon, starEmptyIcon, starFullIcon, starHalfIcon, syncIgnoredIcon, warningIcon } from './extensionsIcons.js';
+import { activationTimeIcon, errorIcon, infoIcon, installCountIcon, preReleaseIcon, privateExtensionIcon, ratingIcon, remoteIcon, restartRequiredIcon, sponsorIcon, starEmptyIcon, starFullIcon, starHalfIcon, syncIgnoredIcon, warningIcon } from './extensionsIcons.js';
 import { registerColor, textLinkForeground } from '../../../../platform/theme/common/colorRegistry.js';
 import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { HoverPosition } from '../../../../base/browser/ui/hover/hoverWidget.js';
-import { MarkdownString } from '../../../../base/common/htmlContent.js';
+import { createCommandUri, escapeMarkdownLinkText, escapeUntrustedMarkdown, isMarkdownString, MarkdownString } from '../../../../base/common/htmlContent.js';
+import { matchesSomeScheme, Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { areSameExtensions } from '../../../../platform/extensionManagement/common/extensionManagementUtil.js';
 import Severity from '../../../../base/common/severity.js';
 import { Color } from '../../../../base/common/color.js';
-import { renderMarkdown } from '../../../../base/browser/markdownRenderer.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
-import { onUnexpectedError } from '../../../../base/common/errors.js';
 import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
 import { KeyCode } from '../../../../base/common/keyCodes.js';
@@ -51,6 +50,7 @@ import { IExplorerService } from '../../files/browser/files.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { VIEW_ID as EXPLORER_VIEW_ID } from '../../files/common/files.js';
 import { IExtensionGalleryManifest, IExtensionGalleryManifestService } from '../../../../platform/extensionManagement/common/extensionGalleryManifest.js';
+import { IMarkdownRendererService } from '../../../../platform/markdown/browser/markdownRenderer.js';
 
 export abstract class ExtensionWidget extends Disposable implements IExtensionContainer {
 	private _extension: IExtension | null = null;
@@ -76,7 +76,8 @@ export function onClick(element: HTMLElement, callback: () => void): IDisposable
 
 export class ExtensionIconWidget extends ExtensionWidget {
 
-	private readonly disposables = this._register(new DisposableStore());
+	private readonly iconLoadingDisposable = this._register(new MutableDisposable());
+	private readonly iconErrorDisposable = this._register(new MutableDisposable());
 	private readonly element: HTMLElement;
 	private readonly iconElement: HTMLImageElement;
 	private readonly defaultIconElement: HTMLElement;
@@ -104,7 +105,8 @@ export class ExtensionIconWidget extends ExtensionWidget {
 		this.iconElement.src = '';
 		this.iconElement.style.display = 'none';
 		this.defaultIconElement.style.display = 'none';
-		this.disposables.clear();
+		this.iconErrorDisposable.clear();
+		this.iconLoadingDisposable.clear();
 	}
 
 	render(): void {
@@ -114,22 +116,24 @@ export class ExtensionIconWidget extends ExtensionWidget {
 		}
 
 		if (this.extension.iconUrl) {
-			this.iconElement.style.display = 'inherit';
-			this.defaultIconElement.style.display = 'none';
 			if (this.iconUrl !== this.extension.iconUrl) {
+				this.iconElement.style.display = 'inherit';
+				this.defaultIconElement.style.display = 'none';
 				this.iconUrl = this.extension.iconUrl;
-				this.disposables.add(addDisposableListener(this.iconElement, 'error', () => {
+				this.iconErrorDisposable.value = addDisposableListener(this.iconElement, 'error', () => {
 					if (this.extension?.iconUrlFallback) {
 						this.iconElement.src = this.extension.iconUrlFallback;
 					} else {
 						this.iconElement.style.display = 'none';
 						this.defaultIconElement.style.display = 'inherit';
 					}
-				}, { once: true }));
+				}, { once: true });
 				this.iconElement.src = this.iconUrl;
 				if (!this.iconElement.complete) {
 					this.iconElement.style.visibility = 'hidden';
-					this.iconElement.onload = () => this.iconElement.style.visibility = 'inherit';
+					this.iconLoadingDisposable.value = addDisposableListener(this.iconElement, 'load', () => {
+						this.iconElement.style.visibility = 'inherit';
+					});
 				} else {
 					this.iconElement.style.visibility = 'inherit';
 				}
@@ -139,6 +143,8 @@ export class ExtensionIconWidget extends ExtensionWidget {
 			this.iconElement.style.display = 'none';
 			this.iconElement.src = '';
 			this.defaultIconElement.style.display = 'inherit';
+			this.iconErrorDisposable.clear();
+			this.iconLoadingDisposable.clear();
 		}
 	}
 }
@@ -146,6 +152,12 @@ export class ExtensionIconWidget extends ExtensionWidget {
 export class InstallCountWidget extends ExtensionWidget {
 
 	private readonly disposables = this._register(new DisposableStore());
+
+	/**
+	 * Whether the small widget also shows the install count of installed extensions. The Extensions view only shows it for
+	 * extensions that aren't installed.
+	 */
+	showsInstalledExtensions = false;
 
 	constructor(
 		readonly container: HTMLElement,
@@ -170,7 +182,7 @@ export class InstallCountWidget extends ExtensionWidget {
 			return;
 		}
 
-		if (this.small && this.extension.state !== ExtensionState.Uninstalled) {
+		if (this.small && !this.showsInstalledExtensions && this.extension.state !== ExtensionState.Uninstalled) {
 			return;
 		}
 
@@ -220,6 +232,12 @@ export class RatingsWidget extends ExtensionWidget {
 	private containerHover: IManagedHover | undefined;
 	private readonly disposables = this._register(new DisposableStore());
 
+	/**
+	 * Whether the small widget also shows the rating of installed extensions. The Extensions view only shows it for
+	 * extensions that aren't installed.
+	 */
+	showsInstalledExtensions = false;
+
 	constructor(
 		readonly container: HTMLElement,
 		private small: boolean,
@@ -249,7 +267,7 @@ export class RatingsWidget extends ExtensionWidget {
 			return;
 		}
 
-		if (this.small && this.extension.state !== ExtensionState.Uninstalled) {
+		if (this.small && !this.showsInstalledExtensions && this.extension.state !== ExtensionState.Uninstalled) {
 			return;
 		}
 
@@ -478,7 +496,7 @@ export class PreReleaseBookmarkWidget extends ExtensionWidget {
 
 export class RemoteBadgeWidget extends ExtensionWidget {
 
-	private readonly remoteBadge = this._register(new MutableDisposable<RemoteBadge>());
+	private readonly remoteBadge = this._register(new MutableDisposable<ExtensionIconBadge>());
 
 	private element: HTMLElement;
 
@@ -489,7 +507,7 @@ export class RemoteBadgeWidget extends ExtensionWidget {
 		@IInstantiationService private readonly instantiationService: IInstantiationService
 	) {
 		super();
-		this.element = append(parent, $('.extension-remote-badge-container'));
+		this.element = append(parent, $(''));
 		this.render();
 		this._register(toDisposable(() => this.clear()));
 	}
@@ -504,38 +522,42 @@ export class RemoteBadgeWidget extends ExtensionWidget {
 		if (!this.extension || !this.extension.local || !this.extension.server || !(this.extensionManagementServerService.localExtensionManagementServer && this.extensionManagementServerService.remoteExtensionManagementServer) || this.extension.server !== this.extensionManagementServerService.remoteExtensionManagementServer) {
 			return;
 		}
-		this.remoteBadge.value = this.instantiationService.createInstance(RemoteBadge, this.tooltip);
+		let tooltip: string | undefined;
+		if (this.tooltip && this.extensionManagementServerService.remoteExtensionManagementServer) {
+			tooltip = localize('remote extension title', "Extension in {0}", this.extensionManagementServerService.remoteExtensionManagementServer.label);
+		}
+		this.remoteBadge.value = this.instantiationService.createInstance(ExtensionIconBadge, remoteIcon, tooltip);
 		append(this.element, this.remoteBadge.value.element);
 	}
 }
 
-class RemoteBadge extends Disposable {
+export class ExtensionIconBadge extends Disposable {
 
 	readonly element: HTMLElement;
 	readonly elementHover: IManagedHover;
 
 	constructor(
-		private readonly tooltip: boolean,
+		private readonly icon: ThemeIcon,
+		private readonly tooltip: string | undefined,
 		@IHoverService hoverService: IHoverService,
 		@ILabelService private readonly labelService: ILabelService,
 		@IThemeService private readonly themeService: IThemeService,
-		@IExtensionManagementServerService private readonly extensionManagementServerService: IExtensionManagementServerService
 	) {
 		super();
-		this.element = $('div.extension-badge.extension-remote-badge');
+		this.element = $('div.extension-badge.extension-icon-badge');
 		this.elementHover = this._register(hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), this.element, ''));
 		this.render();
 	}
 
 	private render(): void {
-		append(this.element, $('span' + ThemeIcon.asCSSSelector(remoteIcon)));
+		append(this.element, $('span' + ThemeIcon.asCSSSelector(this.icon)));
 
 		const applyBadgeStyle = () => {
 			if (!this.element) {
 				return;
 			}
-			const bgColor = this.themeService.getColorTheme().getColor(EXTENSION_BADGE_REMOTE_BACKGROUND);
-			const fgColor = this.themeService.getColorTheme().getColor(EXTENSION_BADGE_REMOTE_FOREGROUND);
+			const bgColor = this.themeService.getColorTheme().getColor(EXTENSION_BADGE_BACKGROUND);
+			const fgColor = this.themeService.getColorTheme().getColor(EXTENSION_BADGE_FOREGROUND);
 			this.element.style.backgroundColor = bgColor ? bgColor.toString() : '';
 			this.element.style.color = fgColor ? fgColor.toString() : '';
 		};
@@ -544,8 +566,8 @@ class RemoteBadge extends Disposable {
 
 		if (this.tooltip) {
 			const updateTitle = () => {
-				if (this.element && this.extensionManagementServerService.remoteExtensionManagementServer) {
-					this.elementHover.update(localize('remote extension title', "Extension in {0}", this.extensionManagementServerService.remoteExtensionManagementServer.label));
+				if (this.element) {
+					this.elementHover.update(this.tooltip);
 				}
 			};
 			this._register(this.labelService.onDidChangeFormatters(() => updateTitle()));
@@ -691,6 +713,34 @@ export class SyncIgnoredWidget extends ExtensionWidget {
 	}
 }
 
+export class ExtensionRestartRequiredWidget extends ExtensionWidget {
+
+	private readonly disposables = this._register(new DisposableStore());
+
+	constructor(
+		private readonly container: HTMLElement,
+		@IHoverService private readonly hoverService: IHoverService,
+	) {
+		super();
+	}
+
+	render(): void {
+		this.disposables.clear();
+		this.container.innerText = '';
+
+		const runtimeState = this.extension?.runtimeState;
+		const reason = typeof runtimeState?.reason === 'string' ? runtimeState.reason : '';
+
+		// Only show "Restart Required" when the runtime state reason clearly indicates
+		// a restart or reload is needed, to avoid mislabeling other runtime actions.
+		if (runtimeState && /restart|reload/i.test(reason)) {
+			const element = append(this.container, $('span.extension-restart-required' + ThemeIcon.asCSSSelector(restartRequiredIcon)));
+			append(this.container, $('span.extension-restart-required-label', undefined, localize('restart required', "Restart Required")));
+			this.disposables.add(this.hoverService.setupManagedHover(getDefaultHoverDelegate('mouse'), element, reason));
+		}
+	}
+}
+
 export class ExtensionRuntimeStatusWidget extends ExtensionWidget {
 
 	constructor(
@@ -743,6 +793,15 @@ export class ExtensionRuntimeStatusWidget extends ExtensionWidget {
 
 }
 
+function toHoverText(text: string): string {
+	return escapeUntrustedMarkdown(text).replace(/ /g, '&nbsp;');
+}
+
+function getHoverWebUrl(link: URI | string | undefined): URL | undefined {
+	const url = link ? URL.parse(link.toString()) : undefined;
+	return url && matchesSomeScheme(url.href, Schemas.http, Schemas.https) ? url : undefined;
+}
+
 export type ExtensionHoverOptions = {
 	position: () => HoverPosition;
 	readonly target: HTMLElement;
@@ -751,6 +810,7 @@ export type ExtensionHoverOptions = {
 export class ExtensionHoverWidget extends ExtensionWidget {
 
 	private readonly hover = this._register(new MutableDisposable<IDisposable>());
+	private readonly hoverRenderDisposables = this._register(new DisposableStore());
 
 	constructor(
 		private readonly options: ExtensionHoverOptions,
@@ -762,18 +822,33 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 		@IExtensionRecommendationsService private readonly extensionRecommendationsService: IExtensionRecommendationsService,
 		@IThemeService private readonly themeService: IThemeService,
 		@IWorkspaceContextService private readonly contextService: IWorkspaceContextService,
+		@IMarkdownRendererService private readonly markdownRendererService: IMarkdownRendererService,
 	) {
 		super();
 	}
 
 	render(): void {
 		this.hover.value = undefined;
+		this.hoverRenderDisposables.clear();
 		if (this.extension) {
 			this.hover.value = this.hoverService.setupManagedHover({
 				delay: this.configurationService.getValue<number>('workbench.hover.delay'),
 				showHover: (options, focus) => {
+					this.hoverRenderDisposables.clear();
+					let content = options.content;
+					if (isMarkdownString(content) && this.extensionStatusAction.status.some(status => status.additionalMessage)) {
+						const container = $('.rendered-markdown');
+						append(container, this.hoverRenderDisposables.add(this.markdownRendererService.render(content)).element);
+						for (const status of this.extensionStatusAction.status) {
+							if (status.additionalMessage) {
+								append(container, this.hoverRenderDisposables.add(this.markdownRendererService.render(status.additionalMessage)).element);
+							}
+						}
+						content = container;
+					}
 					return this.hoverService.showInstantHover({
 						...options,
+						content,
 						additionalClasses: ['extension-hover'],
 						position: {
 							hoverPosition: this.options.position(),
@@ -788,7 +863,16 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 			},
 				this.options.target,
 				{
-					markdown: () => Promise.resolve(this.getHoverMarkdown()),
+					markdown: async () => {
+						// Recompute the status so any time-sensitive content (e.g. the
+						// delayed auto-update message) reflects the current time on each hover.
+						try {
+							await this.extensionStatusAction.recomputeStatus();
+						} catch (error) {
+							// Ignore: fall back to the last computed status.
+						}
+						return this.getHoverMarkdown();
+					},
 					markdownNotSupportedFallback: undefined
 				},
 				{
@@ -806,7 +890,7 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 		}
 		const markdown = new MarkdownString('', { isTrusted: true, supportThemeIcons: true });
 
-		markdown.appendMarkdown(`**${this.extension.displayName}**`);
+		markdown.appendMarkdown(`**`).appendMarkdown(toHoverText(this.extension.displayName)).appendMarkdown(`**`);
 		if (semver.valid(this.extension.version)) {
 			markdown.appendMarkdown(`&nbsp;<span style="background-color:#8080802B;">**&nbsp;_v${this.extension.version}${(this.extension.isPreReleaseVersion ? ' (pre-release)' : '')}_**&nbsp;</span>`);
 		}
@@ -834,11 +918,12 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 				markdown.appendMarkdown(`$(${starFullIcon.id}) [${rating}](${this.extension.url}&ssr=false#review-details)`);
 				addSeparator = true;
 			}
-			if (this.extension.publisherSponsorLink) {
+			const sponsorUrl = getHoverWebUrl(this.extension.publisherSponsorLink);
+			if (sponsorUrl) {
 				if (addSeparator) {
 					markdown.appendText(`  |  `);
 				}
-				markdown.appendMarkdown(`$(${sponsorIcon.id}) [${localize('sponsor', "Sponsor")}](${this.extension.publisherSponsorLink})`);
+				markdown.appendMarkdown(`$(${sponsorIcon.id}) `).appendLink(sponsorUrl.href, localize('sponsor', "Sponsor"));
 				addSeparator = true;
 			}
 		}
@@ -857,20 +942,23 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 		}
 
 		if (this.extension.description) {
-			markdown.appendMarkdown(`${this.extension.description}`);
+			markdown.appendMarkdown(toHoverText(this.extension.description));
 			markdown.appendText(`\n`);
 		}
 
-		if (this.extension.publisherDomain?.verified) {
+		const publisherDomain = this.extension.publisherDomain;
+		const publisherUrl = publisherDomain?.verified ? getHoverWebUrl(publisherDomain.link) : undefined;
+		if (publisherUrl) {
 			const bgColor = this.themeService.getColorTheme().getColor(extensionVerifiedPublisherIconColor);
-			const publisherVerifiedTooltip = localize('publisher verified tooltip', "This publisher has verified ownership of {0}", `[${URI.parse(this.extension.publisherDomain.link).authority}](${this.extension.publisherDomain.link})`);
+			const publisherLink = new MarkdownString().appendLink(publisherUrl.href, escapeMarkdownLinkText(publisherUrl.host));
+			const publisherVerifiedTooltip = localize('publisher verified tooltip', "This publisher has verified ownership of {0}", publisherLink.value);
 			markdown.appendMarkdown(`<span style="color:${bgColor ? Color.Format.CSS.formatHex(bgColor) : '#ffffff'};">$(${verifiedPublisherIcon.id})</span>&nbsp;${publisherVerifiedTooltip}`);
 			markdown.appendText(`\n`);
 		}
 
 		if (this.extension.outdated) {
 			markdown.appendMarkdown(localize('updateRequired', "Latest version:"));
-			markdown.appendMarkdown(`&nbsp;<span style="background-color:#8080802B;">**&nbsp;_v${this.extension.latestVersion}_**&nbsp;</span>`);
+			markdown.appendMarkdown(`&nbsp;<span style="background-color:#8080802B;">**&nbsp;_v${escapeUntrustedMarkdown(this.extension.latestVersion)}_**&nbsp;</span>`);
 			markdown.appendText(`\n`);
 		}
 
@@ -895,8 +983,8 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 				if (extensionRuntimeStatus.runtimeErrors.length || extensionRuntimeStatus.messages.length) {
 					const hasErrors = extensionRuntimeStatus.runtimeErrors.length || extensionRuntimeStatus.messages.some(message => message.type === Severity.Error);
 					const hasWarnings = extensionRuntimeStatus.messages.some(message => message.type === Severity.Warning);
-					const errorsLink = extensionRuntimeStatus.runtimeErrors.length ? `[${extensionRuntimeStatus.runtimeErrors.length === 1 ? localize('uncaught error', '1 uncaught error') : localize('uncaught errors', '{0} uncaught errors', extensionRuntimeStatus.runtimeErrors.length)}](${URI.parse(`command:extension.open?${encodeURIComponent(JSON.stringify([this.extension.identifier.id, ExtensionEditorTab.Features]))}`)})` : undefined;
-					const messageLink = extensionRuntimeStatus.messages.length ? `[${extensionRuntimeStatus.messages.length === 1 ? localize('message', '1 message') : localize('messages', '{0} messages', extensionRuntimeStatus.messages.length)}](${URI.parse(`command:extension.open?${encodeURIComponent(JSON.stringify([this.extension.identifier.id, ExtensionEditorTab.Features]))}`)})` : undefined;
+					const errorsLink = extensionRuntimeStatus.runtimeErrors.length ? `[${extensionRuntimeStatus.runtimeErrors.length === 1 ? localize('uncaught error', '1 uncaught error') : localize('uncaught errors', '{0} uncaught errors', extensionRuntimeStatus.runtimeErrors.length)}](${createCommandUri('extension.open', this.extension.identifier.id, ExtensionEditorTab.Features)})` : undefined;
+					const messageLink = extensionRuntimeStatus.messages.length ? `[${extensionRuntimeStatus.messages.length === 1 ? localize('message', '1 message') : localize('messages', '{0} messages', extensionRuntimeStatus.messages.length)}](${createCommandUri('extension.open', this.extension.identifier.id, ExtensionEditorTab.Features)})` : undefined;
 					markdown.appendMarkdown(`$(${hasErrors ? errorIcon.id : hasWarnings ? warningIcon.id : infoIcon.id}) This extension has reported `);
 					if (errorsLink && messageLink) {
 						markdown.appendMarkdown(`${errorsLink} and ${messageLink}`);
@@ -914,7 +1002,7 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 						const feature = registry.getExtensionFeature(featureId);
 						if (feature) {
 							markdown.appendMarkdown(localize('feature usage label', "{0} usage", feature.label));
-							markdown.appendMarkdown(`: [${localize('total', "{0} {1} requests in last 30 days", accessData.accessTimes.length, feature.accessDataLabel ?? feature.label)}](${URI.parse(`command:extension.open?${encodeURIComponent(JSON.stringify([this.extension.identifier.id, ExtensionEditorTab.Features]))}`)})`);
+							markdown.appendMarkdown(`: [${localize('total', "{0} {1} requests in last 30 days", accessData.accessTimes.length, feature.accessDataLabel ?? feature.label)}](${createCommandUri('extension.open', this.extension.identifier.id, ExtensionEditorTab.Features)})`);
 							markdown.appendText(`\n`);
 						}
 					}
@@ -978,7 +1066,7 @@ export class ExtensionHoverWidget extends ExtensionWidget {
 		if (extension.preRelease) {
 			return undefined;
 		}
-		const preReleaseVersionLink = `[${localize('Show prerelease version', "Pre-Release version")}](${URI.parse(`command:workbench.extensions.action.showPreReleaseVersion?${encodeURIComponent(JSON.stringify([extension.identifier.id]))}`)})`;
+		const preReleaseVersionLink = `[${localize('Show prerelease version', "Pre-Release version")}](${createCommandUri('workbench.extensions.action.showPreReleaseVersion', extension.identifier.id)})`;
 		return localize('has prerelease', "This extension has a {0} available", preReleaseVersionLink);
 	}
 
@@ -994,7 +1082,7 @@ export class ExtensionStatusWidget extends ExtensionWidget {
 	constructor(
 		private readonly container: HTMLElement,
 		private readonly extensionStatusAction: ExtensionStatusAction,
-		@IOpenerService private readonly openerService: IOpenerService,
+		@IMarkdownRendererService private readonly markdownRendererService: IMarkdownRendererService,
 	) {
 		super();
 		this.render();
@@ -1019,15 +1107,13 @@ export class ExtensionStatusWidget extends ExtensionWidget {
 					markdown.appendText(`\n`);
 				}
 			}
-			const rendered = disposables.add(renderMarkdown(markdown, {
-				actionHandler: {
-					callback: (content) => {
-						this.openerService.open(content, { allowCommands: true }).catch(onUnexpectedError);
-					},
-					disposables
-				}
-			}));
+			const rendered = disposables.add(this.markdownRendererService.render(markdown));
 			append(this.container, rendered.element);
+			for (const status of extensionStatus) {
+				if (status.additionalMessage) {
+					append(this.container, disposables.add(this.markdownRendererService.render(status.additionalMessage)).element);
+				}
+			}
 		}
 		this._onDidRender.fire();
 	}

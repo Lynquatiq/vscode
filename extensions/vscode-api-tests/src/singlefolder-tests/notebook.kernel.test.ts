@@ -4,7 +4,6 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
-import 'mocha';
 import { TextDecoder } from 'util';
 import * as vscode from 'vscode';
 import { asPromise, assertNoRpc, closeAllEditors, createRandomFile, DeferredPromise, disposeAll, revertAllDirty, saveAllEditors } from '../utils';
@@ -159,39 +158,61 @@ const apiTestSerializer: vscode.NotebookSerializer = {
 	});
 
 	test('cell execute command takes arguments', async () => {
+		console.log('Step1.cell execute command takes arguments');
 		const notebook = await openRandomNotebookDocument();
+		console.log('Step2.cell execute command takes arguments');
 		await vscode.window.showNotebookDocument(notebook);
+		console.log('Step3.cell execute command takes arguments');
 		assert.strictEqual(vscode.window.activeNotebookEditor !== undefined, true, 'notebook first');
 		const editor = vscode.window.activeNotebookEditor!;
 		const cell = editor.notebook.cellAt(0);
 
+		console.log('Step4.cell execute command takes arguments');
 		await withEvent(vscode.workspace.onDidChangeNotebookDocument, async event => {
+			console.log('Step5.cell execute command takes arguments');
 			await vscode.commands.executeCommand('notebook.execute');
+			console.log('Step6.cell execute command takes arguments');
 			await event;
+			console.log('Step7.cell execute command takes arguments');
 			assert.strictEqual(cell.outputs.length, 1, 'should execute'); // runnable, it worked
 		});
 
+		console.log('Step8.cell execute command takes arguments');
 		await withEvent(vscode.workspace.onDidChangeNotebookDocument, async event => {
+			console.log('Step9.cell execute command takes arguments');
 			await vscode.commands.executeCommand('notebook.cell.clearOutputs');
+			console.log('Step10.cell execute command takes arguments');
 			await event;
+			console.log('Step11.cell execute command takes arguments');
 			assert.strictEqual(cell.outputs.length, 0, 'should clear');
 		});
 
+		console.log('Step12.cell execute command takes arguments');
 		const secondResource = await createRandomNotebookFile();
+		console.log('Step13.cell execute command takes arguments');
 		const secondDocument = await vscode.workspace.openNotebookDocument(secondResource);
+		console.log('Step14.cell execute command takes arguments');
 		await vscode.window.showNotebookDocument(secondDocument);
+		console.log('Step15.cell execute command takes arguments');
 
 		await withEvent<vscode.NotebookDocumentChangeEvent>(vscode.workspace.onDidChangeNotebookDocument, async event => {
+			console.log('Step16.cell execute command takes arguments');
 			await vscode.commands.executeCommand('notebook.cell.execute', { start: 0, end: 1 }, notebook.uri);
+			console.log('Step17.cell execute command takes arguments');
 			await event;
+			console.log('Step18.cell execute command takes arguments');
 			assert.strictEqual(cell.outputs.length, 1, 'should execute'); // runnable, it worked
 			assert.strictEqual(vscode.window.activeNotebookEditor?.notebook.uri.fsPath, secondResource.fsPath);
 		});
+		console.log('Step19.cell execute command takes arguments');
 	});
 
 	test('cell execute command takes arguments 2', async () => {
+		console.log('Step1.cell execute command takes arguments 2');
 		const notebook = await openRandomNotebookDocument();
+		console.log('Step2.cell execute command takes arguments 2');
 		await vscode.window.showNotebookDocument(notebook);
+		console.log('Step3.cell execute command takes arguments 2');
 
 		let firstCellExecuted = false;
 		let secondCellExecuted = false;
@@ -213,7 +234,7 @@ const apiTestSerializer: vscode.NotebookSerializer = {
 			}
 		}));
 
-		vscode.commands.executeCommand('notebook.cell.execute', { document: notebook.uri, ranges: [{ start: 0, end: 1 }, { start: 1, end: 2 }] });
+		await vscode.commands.executeCommand('notebook.cell.execute', { document: notebook.uri, ranges: [{ start: 0, end: 1 }, { start: 1, end: 2 }] });
 
 		await def.p;
 		await saveAllFilesAndCloseAll();
@@ -310,6 +331,43 @@ const apiTestSerializer: vscode.NotebookSerializer = {
 		verifyOutputSyncKernel.controller.dispose();
 	});
 
+	test('copying a running cell preserves copied output when saved', async function () {
+		const notebookType = 'notebook.nbdserializer';
+		testDisposables.push(vscode.workspace.registerNotebookSerializer(notebookType, {
+			deserializeNotebook() {
+				return new vscode.NotebookData([new vscode.NotebookCellData(vscode.NotebookCellKind.Code, 'test', 'javascript')]);
+			},
+			serializeNotebook(data) {
+				return new TextEncoder().encode(JSON.stringify(data.cells.map(cell =>
+					cell.outputs?.map(output => output.items.map(item => new TextDecoder().decode(item.data)))
+				)));
+			}
+		}));
+		const kernel = new Kernel('copyOutputsKernel', 'Copy Outputs Kernel', notebookType);
+		testDisposables.push(kernel.controller);
+		const uri = await createRandomFile('', undefined, '.nbdserializer');
+		const notebook = await vscode.workspace.openNotebookDocument(uri);
+		await vscode.window.showNotebookDocument(notebook);
+		await assertKernel(kernel, notebook);
+
+		const cell = notebook.cellAt(0);
+		const execution = kernel.controller.createNotebookCellExecution(cell);
+		execution.start();
+		try {
+			await execution.replaceOutput([new vscode.NotebookCellOutput([vscode.NotebookCellOutputItem.stdout('before\n')])]);
+			await vscode.commands.executeCommand('notebook.cell.copyDown');
+			await execution.appendOutputItems(vscode.NotebookCellOutputItem.stdout('after\n'), cell.outputs[0]);
+		} finally {
+			execution.end(true);
+		}
+
+		await notebook.save();
+		assert.deepStrictEqual(
+			JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri))),
+			[[['before\nafter\n']], [['before\n']]]
+		);
+	});
+
 	test('executionSummary', async () => {
 		const notebook = await openRandomNotebookDocument();
 		const editor = await vscode.window.showNotebookDocument(notebook);
@@ -334,6 +392,32 @@ const apiTestSerializer: vscode.NotebookSerializer = {
 		assert.strictEqual(cell.executionSummary?.timing?.endTime, 20);
 
 	});
+
+	for (const supportedLanguages of [undefined, []]) {
+		test(`executes after resetting supported languages with ${supportedLanguages === undefined ? 'undefined' : 'an empty array'}`, async () => {
+			const document = await openRandomNotebookDocument();
+			await vscode.window.showNotebookDocument(document);
+			const cell = document.cellAt(0);
+			const execution = { document: document.uri, ranges: [{ start: 0, end: 1 }] };
+
+			defaultKernel.controller.supportedLanguages = ['javascript'];
+			await assertKernel(defaultKernel, document);
+			await vscode.commands.executeCommand('notebook.cell.execute', execution);
+			assert.strictEqual(cell.outputs.length, 0);
+
+			defaultKernel.controller.supportedLanguages = supportedLanguages;
+			await assertKernel(defaultKernel, document);
+			await vscode.commands.executeCommand('notebook.cell.execute', execution);
+
+			assert.deepStrictEqual({
+				outputs: cell.outputs.map(output => output.items.map(item => new TextDecoder().decode(item.data))),
+				success: cell.executionSummary?.success
+			}, {
+				outputs: [['test']],
+				success: true
+			});
+		});
+	}
 
 	test('execution cancelled when delete while executing', async () => {
 		const document = await openRandomNotebookDocument();

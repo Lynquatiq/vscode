@@ -3,7 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import 'mocha';
 import { testPaths, type ISuiteSpec } from '../../helpers';
 import mkdirSpec from '../../../completions/upstream/mkdir';
 
@@ -19,7 +18,7 @@ const allOptions = [
 	'-p',
 	'-v',
 ];
-const expectedCompletions = [{ label: 'mkdir', description: (mkdirSpec as any).description }];
+const expectedCompletions = [{ label: 'mkdir', description: (mkdirSpec as Fig.Subcommand).description }];
 export const mkdirTestSuiteSpec: ISuiteSpec = {
 	name: 'mkdir',
 	completionSpecs: mkdirSpec,

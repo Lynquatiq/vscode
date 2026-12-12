@@ -23,6 +23,7 @@ import { createDecorator } from '../../instantiation/common/instantiation.js';
 import { Extensions as JSONExtensions, IJSONContributionRegistry } from '../../jsonschemas/common/jsonContributionRegistry.js';
 import { ILogService } from '../../log/common/log.js';
 import { Registry } from '../../registry/common/platform.js';
+import { StorageScope } from '../../storage/common/storage.js';
 import { IUserDataProfile, UseDefaultProfileFlags } from '../../userDataProfile/common/userDataProfile.js';
 import { IUserDataSyncMachine } from './userDataSyncMachines.js';
 
@@ -139,6 +140,8 @@ export function registerConfiguration(): IDisposable {
 
 // #region User Data Sync Store
 
+export const NON_EXISTING_RESOURCE_REF = '0';
+
 export interface IUserData {
 	ref: string;
 	content: string | null;
@@ -200,7 +203,15 @@ export interface IUserDataManifest {
 	readonly collections?: IUserDataCollectionManifest;
 }
 
-export interface IUserDataActivityData {
+export function isUserDataManifest(thing: any): thing is IUserDataManifest {
+	return thing
+		&& isString(thing.session)
+		&& isString(thing.ref)
+		&& (isObject(thing.latest) || thing.latest === undefined)
+		&& (isObject(thing.collections) || thing.collections === undefined);
+}
+
+export interface IUserDataSyncActivityData {
 	resources?: {
 		[resourceId: string]: { created: number; content: string }[];
 	};
@@ -209,6 +220,15 @@ export interface IUserDataActivityData {
 			resources?: {
 				[resourceId: string]: { created: number; content: string }[];
 			} | undefined;
+		};
+	};
+}
+
+export interface IUserDataSyncLatestData {
+	resources?: IStringDictionary<IUserData>;
+	collections?: {
+		[collectionId: string]: {
+			resources?: IStringDictionary<IUserData>;
 		};
 	};
 }
@@ -251,6 +271,7 @@ export interface IUserDataSyncStoreService {
 	createCollection(headers?: IHeaders): Promise<string>;
 	deleteCollection(collection?: string, headers?: IHeaders): Promise<void>;
 
+	getLatestData(headers?: IHeaders): Promise<IUserDataSyncLatestData | null>;
 	getActivityData(): Promise<VSBufferReadableStream>;
 
 	clear(): Promise<void>;
@@ -403,6 +424,7 @@ export interface IRemoteSyncExtension {
 export interface IStorageValue {
 	version: number;
 	value: string;
+	scope?: StorageScope;
 }
 
 export interface IGlobalState {
@@ -500,7 +522,7 @@ export interface IUserDataSynchroniser {
 
 	readonly onDidChangeLocal: Event<void>;
 
-	sync(manifest: IUserDataResourceManifest | null, preview: boolean, userDataSyncConfiguration: IUserDataSyncConfiguration, headers: IHeaders): Promise<IUserDataSyncResourcePreview | null>;
+	sync(refOrUserData: string | IUserData | null, preview: boolean, userDataSyncConfiguration: IUserDataSyncConfiguration, headers: IHeaders): Promise<IUserDataSyncResourcePreview | null>;
 	accept(resource: URI, content?: string | null): Promise<IUserDataSyncResourcePreview | null>;
 	apply(force: boolean, headers: IHeaders): Promise<IUserDataSyncResourcePreview | null>;
 	stop(): Promise<void>;
@@ -525,7 +547,7 @@ export function getEnablementKey(resource: SyncResource) { return `sync.enable.$
 // #region User Data Sync Services
 export const IUserDataSyncEnablementService = createDecorator<IUserDataSyncEnablementService>('IUserDataSyncEnablementService');
 export interface IUserDataSyncEnablementService {
-	_serviceBrand: any;
+	_serviceBrand: undefined;
 
 	readonly onDidChangeEnablement: Event<boolean>;
 	isEnabled(): boolean;
@@ -560,7 +582,7 @@ export interface IUserDataManualSyncTask {
 
 export const IUserDataSyncService = createDecorator<IUserDataSyncService>('IUserDataSyncService');
 export interface IUserDataSyncService {
-	_serviceBrand: any;
+	_serviceBrand: undefined;
 
 	readonly status: SyncStatus;
 	readonly onDidChangeStatus: Event<SyncStatus>;
@@ -597,7 +619,7 @@ export interface IUserDataSyncService {
 
 export const IUserDataSyncResourceProviderService = createDecorator<IUserDataSyncResourceProviderService>('IUserDataSyncResourceProviderService');
 export interface IUserDataSyncResourceProviderService {
-	_serviceBrand: any;
+	_serviceBrand: undefined;
 	getRemoteSyncedProfiles(): Promise<ISyncUserDataProfile[]>;
 	getLocalSyncedProfiles(location?: URI): Promise<ISyncUserDataProfile[]>;
 	getRemoteSyncResourceHandles(syncResource: SyncResource, profile?: ISyncUserDataProfile): Promise<ISyncResourceHandle[]>;
@@ -613,7 +635,7 @@ export type SyncOptions = { immediately?: boolean; skipIfSyncedRecently?: boolea
 
 export const IUserDataAutoSyncService = createDecorator<IUserDataAutoSyncService>('IUserDataAutoSyncService');
 export interface IUserDataAutoSyncService {
-	_serviceBrand: any;
+	_serviceBrand: undefined;
 	readonly onError: Event<UserDataSyncError>;
 	turnOn(): Promise<void>;
 	turnOff(everywhere: boolean): Promise<void>;

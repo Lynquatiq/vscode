@@ -13,21 +13,21 @@ import { getDefaultHoverDelegate } from '../hover/hoverDelegateFactory.js';
 import { IHoverDelegate } from '../hover/hoverDelegate.js';
 import { ISelectBoxOptions, ISelectBoxStyles, ISelectOptionItem, SelectBox } from '../selectBox/selectBox.js';
 import { IToggleStyles } from '../toggle/toggle.js';
-import { Action, ActionRunner, IAction, IActionChangeEvent, IActionRunner, Separator } from '../../../common/actions.js';
+import { Action, ActionRunner, getActionForAltMode, IAction, IActionChangeEvent, IActionRunner, Separator } from '../../../common/actions.js';
 import { Disposable } from '../../../common/lifecycle.js';
 import * as platform from '../../../common/platform.js';
 import * as types from '../../../common/types.js';
 import './actionbar.css';
 import * as nls from '../../../../nls.js';
-import type { IManagedHover } from '../hover/hover.js';
+import type { IManagedHover, IManagedHoverContent, IManagedHoverOptions } from '../hover/hover.js';
 import { getBaseLayerHoverDelegate } from '../hover/hoverDelegate2.js';
 
 export interface IBaseActionViewItemOptions {
-	draggable?: boolean;
-	isMenu?: boolean;
-	isTabList?: boolean;
-	useEventAsContext?: boolean;
-	hoverDelegate?: IHoverDelegate;
+	readonly draggable?: boolean;
+	readonly isMenu?: boolean;
+	readonly isTabList?: boolean;
+	readonly useEventAsContext?: boolean;
+	readonly hoverDelegate?: IHoverDelegate;
 }
 
 export class BaseActionViewItem extends Disposable implements IActionViewItem {
@@ -45,7 +45,11 @@ export class BaseActionViewItem extends Disposable implements IActionViewItem {
 
 	private _actionRunner: IActionRunner | undefined;
 
-	constructor(context: unknown, action: IAction, protected options: IBaseActionViewItemOptions = {}) {
+	constructor(
+		context: unknown,
+		action: IAction,
+		protected readonly options: IBaseActionViewItemOptions = {}
+	) {
 		super();
 
 		this._context = context || this;
@@ -170,7 +174,11 @@ export class BaseActionViewItem extends Disposable implements IActionViewItem {
 		EventHelper.stop(event, true);
 
 		const context = types.isUndefinedOrNull(this._context) ? this.options?.useEventAsContext ? event : { preserveFocus } : this._context;
-		this.actionRunner.run(this._action, context);
+		this.actionRunner.run(this.getActionToRun(event), context);
+	}
+
+	getActionToRun(event: EventLike & { readonly altKey?: boolean; readonly shiftKey?: boolean }): IAction {
+		return this.options?.isMenu ? getActionForAltMode(this._action, event) : this._action;
 	}
 
 	// Only set the tabIndex on the element once it is about to get focused
@@ -221,18 +229,26 @@ export class BaseActionViewItem extends Disposable implements IActionViewItem {
 		return this.action.tooltip;
 	}
 
+	protected getHoverContents(): IManagedHoverContent | undefined {
+		return this.getTooltip();
+	}
+
+	protected getHoverOptions(): IManagedHoverOptions | undefined {
+		return undefined;
+	}
+
 	protected updateTooltip(): void {
 		if (!this.element) {
 			return;
 		}
-		const title = this.getTooltip() ?? '';
+		const title = this.getHoverContents() ?? '';
 		this.updateAriaLabel();
 
 		if (!this.customHover && title !== '') {
 			const hoverDelegate = this.options.hoverDelegate ?? getDefaultHoverDelegate('element');
-			this.customHover = this._store.add(getBaseLayerHoverDelegate().setupManagedHover(hoverDelegate, this.element, title));
+			this.customHover = this._store.add(getBaseLayerHoverDelegate().setupManagedHover(hoverDelegate, this.element, title, this.getHoverOptions()));
 		} else if (this.customHover) {
-			this.customHover.update(title);
+			this.customHover.update(title, this.getHoverOptions());
 		}
 	}
 
@@ -241,6 +257,13 @@ export class BaseActionViewItem extends Disposable implements IActionViewItem {
 			const title = this.getTooltip() ?? '';
 			this.element.setAttribute('aria-label', title);
 		}
+	}
+
+	/**
+	 * Hides the item's hover if it shows, and cancels one that is about to show.
+	 */
+	protected hideHover(): void {
+		this.customHover?.hide();
 	}
 
 	protected updateClass(): void {
@@ -264,24 +287,27 @@ export class BaseActionViewItem extends Disposable implements IActionViewItem {
 export interface IActionViewItemOptions extends IBaseActionViewItemOptions {
 	icon?: boolean;
 	label?: boolean;
-	keybinding?: string | null;
-	keybindingNotRenderedWithLabel?: boolean;
-	toggleStyles?: IToggleStyles;
+	readonly keybinding?: string | null;
+	readonly keybindingNotRenderedWithLabel?: boolean;
+	readonly toggleStyles?: IToggleStyles;
 }
 
 export class ActionViewItem extends BaseActionViewItem {
 
 	protected label: HTMLElement | undefined;
-	protected override options: IActionViewItemOptions;
+	protected override readonly options: IActionViewItemOptions;
 
 	private cssClass?: string;
 
 	constructor(context: unknown, action: IAction, options: IActionViewItemOptions) {
+		options = {
+			...options,
+			icon: options.icon !== undefined ? options.icon : false,
+			label: options.label !== undefined ? options.label : true,
+		};
 		super(context, action, options);
 
 		this.options = options;
-		this.options.icon = options.icon !== undefined ? options.icon : false;
-		this.options.label = options.label !== undefined ? options.label : true;
 		this.cssClass = '';
 	}
 
@@ -350,12 +376,17 @@ export class ActionViewItem extends BaseActionViewItem {
 	}
 
 	protected override updateLabel(): void {
-		if (this.options.label && this.label) {
+		// A separator's label is a menu header, which action bars do not render
+		if (this.options.label && this.label && this.action.id !== Separator.ID) {
 			this.label.textContent = this.action.label;
 		}
 	}
 
 	protected override getTooltip() {
+		if (this.action.id === Separator.ID) {
+			return undefined;
+		}
+
 		let title: string | null = null;
 
 		if (this.action.tooltip) {
@@ -374,7 +405,10 @@ export class ActionViewItem extends BaseActionViewItem {
 		if (this.cssClass && this.label) {
 			this.label.classList.remove(...this.cssClass.split(' '));
 		}
-		if (this.options.icon) {
+		if (this.action.id === Separator.ID && this.action.class) {
+			this.label?.classList.add(this.action.class);
+
+		} else if (this.options.icon) {
 			this.cssClass = this.getClass();
 
 			if (this.label) {
@@ -422,12 +456,12 @@ export class ActionViewItem extends BaseActionViewItem {
 				if (this.options.isTabList) {
 					this.label.setAttribute('aria-selected', this.action.checked ? 'true' : 'false');
 				} else {
-					this.label.setAttribute('aria-checked', this.action.checked ? 'true' : 'false');
-					this.label.setAttribute('role', 'checkbox');
+					this.label.setAttribute('aria-pressed', this.action.checked ? 'true' : 'false');
+					this.label.setAttribute('role', 'button');
 				}
 			} else {
 				this.label.classList.remove('checked');
-				this.label.removeAttribute(this.options.isTabList ? 'aria-selected' : 'aria-checked');
+				this.label.removeAttribute(this.options.isTabList ? 'aria-selected' : 'aria-pressed');
 				this.label.setAttribute('role', this.getDefaultAriaRole());
 			}
 		}

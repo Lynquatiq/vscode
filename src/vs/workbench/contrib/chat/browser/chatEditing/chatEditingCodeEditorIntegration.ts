@@ -3,51 +3,79 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import '../media/chatEditorController.css';
+import './media/chatEditorController.css';
 
 import { getTotalWidth } from '../../../../../base/browser/dom.js';
+import { RunOnceScheduler } from '../../../../../base/common/async.js';
 import { Event } from '../../../../../base/common/event.js';
-import { DisposableStore, dispose, toDisposable } from '../../../../../base/common/lifecycle.js';
-import { autorun, constObservable, derived, IObservable, observableFromEvent, observableValue } from '../../../../../base/common/observable.js';
+import { DisposableStore, dispose, IDisposable, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
+import { autorun, autorunSelfDisposable, constObservable, derived, IObservable, observableFromEvent, observableValue } from '../../../../../base/common/observable.js';
 import { basename, isEqual } from '../../../../../base/common/resources.js';
 import { themeColorFromId } from '../../../../../base/common/themables.js';
 import { ICodeEditor, IOverlayWidget, IOverlayWidgetPosition, IOverlayWidgetPositionCoordinates, IViewZone, MouseTargetType } from '../../../../../editor/browser/editorBrowser.js';
 import { observableCodeEditor } from '../../../../../editor/browser/observableCodeEditor.js';
 import { AccessibleDiffViewer, IAccessibleDiffViewerModel } from '../../../../../editor/browser/widget/diffEditor/components/accessibleDiffViewer.js';
-import { RenderOptions, LineSource, renderLines } from '../../../../../editor/browser/widget/diffEditor/components/diffEditorViewZones/renderLines.js';
-import { diffAddDecoration, diffWholeLineAddDecoration, diffDeleteDecoration } from '../../../../../editor/browser/widget/diffEditor/registrations.contribution.js';
+import { LineSource, renderLines, RenderOptions } from '../../../../../editor/browser/widget/diffEditor/components/diffEditorViewZones/renderLines.js';
+import { diffAddDecoration, diffDeleteDecoration, diffWholeLineAddDecoration } from '../../../../../editor/browser/widget/diffEditor/registrations.contribution.js';
 import { EditorOption, IEditorOptions } from '../../../../../editor/common/config/editorOptions.js';
-import { LineRange } from '../../../../../editor/common/core/ranges/lineRange.js';
 import { Position } from '../../../../../editor/common/core/position.js';
 import { Range } from '../../../../../editor/common/core/range.js';
+import { LineRange } from '../../../../../editor/common/core/ranges/lineRange.js';
 import { Selection } from '../../../../../editor/common/core/selection.js';
 import { IDocumentDiff } from '../../../../../editor/common/diff/documentDiffProvider.js';
 import { DetailedLineRangeMapping } from '../../../../../editor/common/diff/rangeMapping.js';
+import { IEditorDecorationsCollection } from '../../../../../editor/common/editorCommon.js';
 import { IModelDeltaDecoration, ITextModel, MinimapPosition, OverviewRulerLane, TrackedRangeStickiness } from '../../../../../editor/common/model.js';
 import { ModelDecorationOptions } from '../../../../../editor/common/model/textModel.js';
+import { InlineDecoration, InlineDecorationType } from '../../../../../editor/common/viewModel/inlineDecorations.js';
 import { localize } from '../../../../../nls.js';
 import { AccessibilitySignal, IAccessibilitySignalService } from '../../../../../platform/accessibilitySignal/browser/accessibilitySignalService.js';
-import { MenuWorkbenchToolBar, HiddenItemStrategy } from '../../../../../platform/actions/browser/toolbar.js';
+import { HiddenItemStrategy, MenuWorkbenchToolBar } from '../../../../../platform/actions/browser/toolbar.js';
 import { MenuId } from '../../../../../platform/actions/common/actions.js';
 import { TextEditorSelectionRevealType } from '../../../../../platform/editor/common/editor.js';
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
 import { EditorsOrder, IEditorIdentifier, isDiffEditorInput } from '../../../../common/editor.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
-import { overviewRulerModifiedForeground, minimapGutterModifiedBackground, overviewRulerAddedForeground, minimapGutterAddedBackground, overviewRulerDeletedForeground, minimapGutterDeletedBackground } from '../../../scm/common/quickDiff.js';
-import { IChatAgentService } from '../../common/chatAgents.js';
-import { IModifiedFileEntry, IModifiedFileEntryChangeHunk, IModifiedFileEntryEditorIntegration, ModifiedFileEntryState } from '../../common/chatEditingService.js';
+import { minimapGutterAddedBackground, minimapGutterDeletedBackground, minimapGutterModifiedBackground, overviewRulerAddedForeground, overviewRulerDeletedForeground, overviewRulerModifiedForeground } from '../../../scm/common/quickDiff.js';
+import { IChatEditingService, IModifiedFileEntry, IModifiedFileEntryChangeHunk, IModifiedFileEntryEditorIntegration, ModifiedFileEntryState } from '../../common/editing/chatEditingService.js';
 import { isTextDiffEditorForEntry } from './chatEditing.js';
-import { IEditorDecorationsCollection } from '../../../../../editor/common/editorCommon.js';
-import { ChatAgentLocation } from '../../common/constants.js';
-import { InlineDecoration, InlineDecorationType } from '../../../../../editor/common/viewModel/inlineDecorations.js';
+import { ActionViewItem } from '../../../../../base/browser/ui/actionbar/actionViewItems.js';
+import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+import { ctxCursorInChangeRange } from './chatEditingEditorContextKeys.js';
+import { LinkedList } from '../../../../../base/common/linkedList.js';
+import { ChatEditingExplanationWidgetManager } from './chatEditingExplanationWidget.js';
+import { IChatEditingExplanationModelManager } from './chatEditingExplanationModelManager.js';
+import { IChatWidgetService } from '../chat.js';
 
 export interface IDocumentDiff2 extends IDocumentDiff {
 
 	originalModel: ITextModel;
 	modifiedModel: ITextModel;
+	readonly modifiedVersionId?: number;
 
 	keep(changes: DetailedLineRangeMapping): Promise<boolean>;
 	undo(changes: DetailedLineRangeMapping): Promise<boolean>;
+}
+
+class ObjectPool<T extends IDisposable> {
+
+	private readonly _free = new LinkedList<T>();
+
+	dispose(): void {
+		dispose(this._free);
+	}
+
+	get(): T | undefined {
+		return this._free.shift();
+	}
+
+	putBack(obj: T): void {
+		this._free.push(obj);
+	}
+
+	get free(): Iterable<T> {
+		return this._free;
+	}
 }
 
 export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEditorIntegration {
@@ -61,8 +89,11 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 	private readonly _diffLineDecorations: IEditorDecorationsCollection;
 	private readonly _diffVisualDecorations: IEditorDecorationsCollection;
 	private readonly _diffHunksRenderStore = this._store.add(new DisposableStore());
+	private readonly _diffHunkWidgetPool = this._store.add(new ObjectPool<DiffHunkWidget>());
 	private readonly _diffHunkWidgets: DiffHunkWidget[] = [];
 	private _viewZones: string[] = [];
+	/** Closes the diff editors that {@link toggleDiff} opened once the changes are kept or undone. */
+	private readonly _closeDiffEditorsWhenDecided = this._store.add(new MutableDisposable());
 
 	private readonly _accessibleDiffViewVisible = observableValue<boolean>(this, false);
 
@@ -71,16 +102,27 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 		private readonly _editor: ICodeEditor,
 		documentDiffInfo: IObservable<IDocumentDiff2>,
 		renderDiffImmediately: boolean,
-		@IChatAgentService private readonly _chatAgentService: IChatAgentService,
 		@IEditorService private readonly _editorService: IEditorService,
 		@IAccessibilitySignalService private readonly _accessibilitySignalsService: IAccessibilitySignalService,
+		@IContextKeyService contextKeyService: IContextKeyService,
 		@IInstantiationService instantiationService: IInstantiationService,
+		@IChatEditingService _chatEditingService: IChatEditingService,
+		@IChatEditingExplanationModelManager private readonly _explanationModelManager: IChatEditingExplanationModelManager,
+		@IChatWidgetService private readonly _chatWidgetService: IChatWidgetService,
 	) {
 		this._diffLineDecorations = _editor.createDecorationsCollection();
 		const codeEditorObs = observableCodeEditor(_editor);
 
 		this._diffLineDecorations = this._editor.createDecorationsCollection(); // tracks the line range w/o visuals (used for navigate)
 		this._diffVisualDecorations = this._editor.createDecorationsCollection(); // tracks the real diff with character level inserts
+
+		// Create explanation widget manager and connect it to the model manager
+		this._store.add(new ChatEditingExplanationWidgetManager(
+			this._editor,
+			this._chatWidgetService,
+			this._explanationModelManager,
+			this._entry.modifiedURI,
+		));
 
 		const enabledObs = derived(r => {
 			if (!isEqual(codeEditorObs.model.read(r)?.uri, documentDiffInfo.read(r).modifiedModel.uri)) {
@@ -160,22 +202,32 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 			}
 		}));
 
+		const _ctxCursorInChangeRange = ctxCursorInChangeRange.bindTo(contextKeyService);
 
 		// accessibility: signals while cursor changes
+		// ctx: cursor in change range
 		this._store.add(autorun(r => {
 			const position = codeEditorObs.positions.read(r)?.at(0);
 			if (!position || !enabledObs.read(r)) {
+				_ctxCursorInChangeRange.reset();
 				return;
 			}
 
 			const diff = documentDiffInfo.read(r);
-			const mapping = diff.changes.find(m => m.modified.contains(position.lineNumber) || m.modified.isEmpty && m.modified.startLineNumber === position.lineNumber);
-			if (mapping?.modified.isEmpty) {
-				this._accessibilitySignalsService.playSignal(AccessibilitySignal.diffLineDeleted, { source: 'chatEditingEditor.cursorPositionChanged' });
-			} else if (mapping?.original.isEmpty) {
-				this._accessibilitySignalsService.playSignal(AccessibilitySignal.diffLineInserted, { source: 'chatEditingEditor.cursorPositionChanged' });
-			} else if (mapping) {
-				this._accessibilitySignalsService.playSignal(AccessibilitySignal.diffLineModified, { source: 'chatEditingEditor.cursorPositionChanged' });
+			const changeAtCursor = diff.changes.find(m => m.modified.contains(position.lineNumber) || m.modified.isEmpty && m.modified.startLineNumber === position.lineNumber);
+
+			_ctxCursorInChangeRange.set(!!changeAtCursor);
+
+			if (changeAtCursor) {
+				let signal: AccessibilitySignal;
+				if (changeAtCursor.modified.isEmpty) {
+					signal = AccessibilitySignal.diffLineDeleted;
+				} else if (changeAtCursor.original.isEmpty) {
+					signal = AccessibilitySignal.diffLineInserted;
+				} else {
+					signal = AccessibilitySignal.diffLineModified;
+				}
+				this._accessibilitySignalsService.playSignal(signal, { source: 'chatEditingEditor.cursorPositionChanged' });
 			}
 		}));
 
@@ -267,6 +319,9 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 		});
 		this._viewZones = [];
 		this._diffHunksRenderStore.clear();
+		for (const widget of this._diffHunkWidgetPool.free) {
+			widget.remove();
+		}
 		this._diffVisualDecorations.clear();
 	}
 
@@ -377,6 +432,7 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 						const viewZoneData: IViewZone = {
 							afterLineNumber: diffEntry.modified.startLineNumber - 1,
 							heightInLines: result.heightInLines,
+							minWidthInPx: result.minWidthInPx,
 							domNode,
 							ordinal: 50000 + 2 // more than https://github.com/microsoft/vscode/blob/bf52a5cfb2c75a7327c9adeaefbddc06d529dcad/src/vs/workbench/contrib/inlineChat/browser/inlineChatZoneWidget.ts#L42
 						};
@@ -388,10 +444,19 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 				if (reviewMode || diffMode) {
 
 					// Add content widget for each diff change
-					const widget = this._editor.invokeWithinContext(accessor => {
-						const instaService = accessor.get(IInstantiationService);
-						return instaService.createInstance(DiffHunkWidget, diff, diffEntry, this._editor.getModel()!.getVersionId(), this._editor, isCreatedContent ? 0 : extraLines);
-					});
+					let widget = this._diffHunkWidgetPool.get();
+					if (!widget) {
+						// make a new one
+						widget = this._editor.invokeWithinContext(accessor => {
+							const instaService = accessor.get(IInstantiationService);
+							return instaService.createInstance(DiffHunkWidget, this._editor, diff, diffEntry, this._editor.getModel()!.getVersionId(), isCreatedContent ? 0 : extraLines);
+						});
+					} else {
+						widget.update(diff, diffEntry, this._editor.getModel()!.getVersionId(), isCreatedContent ? 0 : extraLines);
+					}
+					this._diffHunksRenderStore.add(toDisposable(() => {
+						this._diffHunkWidgetPool.putBack(widget);
+					}));
 
 					widget.layout(diffEntry.modified.startLineNumber);
 
@@ -412,10 +477,13 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 		const diffHunkDecoCollection = this._editor.createDecorationsCollection(diffHunkDecorations);
 
 		this._diffHunksRenderStore.add(toDisposable(() => {
-			dispose(this._diffHunkWidgets);
-			this._diffHunkWidgets.length = 0;
 			diffHunkDecoCollection.clear();
 		}));
+
+		// HIDE pooled widgets that are not used
+		for (const extraWidget of this._diffHunkWidgetPool.free) {
+			extraWidget.remove();
+		}
 
 		const positionObs = observableFromEvent(this._editor.onDidChangeCursorPosition, _ => this._editor.getPosition());
 
@@ -442,6 +510,18 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 			toggleWidget(widget);
 		}));
 
+
+		this._diffHunksRenderStore.add(this._editor.onMouseUp(e => {
+			// set approximate position when clicking on view zone
+			if (e.target.type === MouseTargetType.CONTENT_VIEW_ZONE) {
+				const zone = e.target.detail;
+				const idx = this._viewZones.findIndex(id => id === zone.viewZoneId);
+				if (idx >= 0) {
+					this._editor.setPosition(e.target.position);
+					this._editor.focus();
+				}
+			}
+		}));
 
 		this._diffHunksRenderStore.add(this._editor.onMouseMove(e => {
 
@@ -617,22 +697,20 @@ export class ChatEditingCodeEditorIntegration implements IModifiedFileEntryEdito
 		// Use the 'show' argument to control the diff state if provided
 		if (show !== undefined ? show : !isDiffEditor) {
 			// Open DIFF editor
-			const defaultAgentName = this._chatAgentService.getDefaultAgent(ChatAgentLocation.Panel)?.fullName;
 			const diffEditor = await this._editorService.openEditor({
 				original: { resource: this._entry.originalURI },
 				modified: { resource: this._entry.modifiedURI },
 				options: { selection },
-				label: defaultAgentName
-					? localize('diff.agent', '{0} (changes from {1})', basename(this._entry.modifiedURI), defaultAgentName)
-					: localize('diff.generic', '{0} (changes from chat)', basename(this._entry.modifiedURI))
+				label: localize('diff.generic', '{0} (changes from chat)', basename(this._entry.modifiedURI))
 			});
 
 			if (diffEditor && diffEditor.input) {
 				diffEditor.getControl()?.setSelection(selection);
-				const d = autorun(r => {
+				// Ends with this integration too, as when the entry is disposed before its changes are decided.
+				this._closeDiffEditorsWhenDecided.value = autorunSelfDisposable(r => {
 					const state = this._entry.state.read(r);
 					if (state === ModifiedFileEntryState.Accepted || state === ModifiedFileEntryState.Rejected) {
-						d.dispose();
+						r.dispose();
 						const editorIdents: IEditorIdentifier[] = [];
 						for (const candidate of this._editorService.getEditors(EditorsOrder.MOST_RECENTLY_ACTIVE)) {
 							if (isDiffEditorInput(candidate.editor)
@@ -667,22 +745,35 @@ class DiffHunkWidget implements IOverlayWidget, IModifiedFileEntryChangeHunk {
 
 	private readonly _domNode: HTMLElement;
 	private readonly _store = new DisposableStore();
+	// Match the opacity transition in chatEditorController.css.
+	private readonly _hideToolbarScheduler = this._store.add(new RunOnceScheduler(() => this._hideToolbar(), 200));
+	private readonly _toolbarStore = this._store.add(new DisposableStore());
+	private _toolbar: MenuWorkbenchToolBar | undefined;
+	private _toolbarVisible = false;
+	private _runningActions = 0;
 	private _position: IOverlayWidgetPosition | undefined;
 	private _lastStartLineNumber: number | undefined;
-
+	private _removed: boolean = false;
 
 	constructor(
-		private readonly _diffInfo: IDocumentDiff2,
-		private readonly _change: DetailedLineRangeMapping,
-		private readonly _versionId: number,
 		private readonly _editor: ICodeEditor,
-		private readonly _lineDelta: number,
-		@IInstantiationService instaService: IInstantiationService,
+		private _diffInfo: IDocumentDiff2,
+		private _change: DetailedLineRangeMapping,
+		private _versionId: number,
+		private _lineDelta: number,
+		@IInstantiationService private readonly _instantiationService: IInstantiationService,
 	) {
 		this._domNode = document.createElement('div');
 		this._domNode.className = 'chat-diff-change-content-widget';
+		this._editor.addOverlayWidget(this);
+	}
 
-		const toolbar = instaService.createInstance(MenuWorkbenchToolBar, this._domNode, MenuId.ChatEditingEditorHunk, {
+	private _showToolbar(): void {
+		// Preserve the toolbar when reusing a visible widget to avoid blinking and losing focus.
+		if (this._toolbar) {
+			return;
+		}
+		const toolbar = this._toolbarStore.add(this._instantiationService.createInstance(MenuWorkbenchToolBar, this._domNode, MenuId.ChatEditingEditorHunk, {
 			telemetrySource: 'chatEditingEditorHunk',
 			hiddenItemStrategy: HiddenItemStrategy.NoHide,
 			toolbarOptions: { primaryGroup: () => true, },
@@ -690,16 +781,62 @@ class DiffHunkWidget implements IOverlayWidget, IModifiedFileEntryChangeHunk {
 				renderShortTitle: true,
 				arg: this,
 			},
-		});
+			actionViewItemProvider: (action, options) => {
+				const isPrimary = action.id === 'chatEditor.action.acceptHunk';
+				if (!action.class) {
+					return new class extends ActionViewItem {
+						constructor() {
+							super(undefined, action, { ...options, keybindingNotRenderedWithLabel: true /* hide keybinding for actions without icon */, icon: false, label: true });
+						}
+						override render(container: HTMLElement): void {
+							super.render(container);
+							if (isPrimary) {
+								this.element?.classList.add('primary');
+							}
+						}
+					};
+				}
+				return undefined;
+			}
+		}));
 
-		this._store.add(toolbar);
-		this._store.add(toolbar.actionRunner.onWillRun(_ => _editor.focus()));
-		this._editor.addOverlayWidget(this);
+		this._toolbar = toolbar;
+		this._toolbarStore.add(toolbar.actionRunner.onWillRun(() => {
+			this._runningActions++;
+			this._editor.focus();
+		}));
+		this._toolbarStore.add(toolbar.actionRunner.onDidRun(() => {
+			// Keep the runner alive until every completion listener has received the result.
+			queueMicrotask(() => {
+				this._runningActions--;
+				if (!this._toolbarVisible) {
+					this._hideToolbar();
+				}
+			});
+		}));
+	}
+
+	private _hideToolbar(): void {
+		// Resolving a hunk can hide its toolbar before the action reports completion.
+		if (this._toolbarVisible || this._runningActions > 0 || this._hideToolbarScheduler.isScheduled()) {
+			return;
+		}
+		this._toolbarStore.clear();
+		this._toolbar = undefined;
+	}
+
+	update(diffInfo: IDocumentDiff2, change: DetailedLineRangeMapping, versionId: number, lineDelta: number): void {
+		this._diffInfo = diffInfo;
+		this._change = change;
+		this._versionId = versionId;
+		this._lineDelta = lineDelta;
 	}
 
 	dispose(): void {
 		this._store.dispose();
+		this._toolbar = undefined;
 		this._editor.removeOverlayWidget(this);
+		this._removed = true;
 	}
 
 	getId(): string {
@@ -713,18 +850,42 @@ class DiffHunkWidget implements IOverlayWidget, IModifiedFileEntryChangeHunk {
 		const scrollTop = this._editor.getScrollTop();
 
 		this._position = {
-			stackOridinal: 1,
+			stackOrdinal: 1,
 			preference: {
 				top: this._editor.getTopForLineNumber(startLineNumber) - scrollTop - (lineHeight * this._lineDelta),
 				left: contentLeft + contentWidth - (2 * verticalScrollbarWidth + getTotalWidth(this._domNode))
 			}
 		};
 
-		this._editor.layoutOverlayWidget(this);
+		if (this._removed) {
+			this._removed = false;
+			this._editor.addOverlayWidget(this);
+		} else {
+			this._editor.layoutOverlayWidget(this);
+		}
 		this._lastStartLineNumber = startLineNumber;
 	}
 
+	remove(): void {
+		this._toolbarVisible = false;
+		this._hideToolbarScheduler.cancel();
+		this._hideToolbar();
+		this._editor.removeOverlayWidget(this);
+		this._removed = true;
+	}
+
 	toggle(show: boolean) {
+		if (this._store.isDisposed || this._removed) {
+			return;
+		}
+		const wasVisible = this._toolbarVisible;
+		this._toolbarVisible = show;
+		if (show) {
+			this._hideToolbarScheduler.cancel();
+			this._showToolbar();
+		} else if (wasVisible) {
+			this._hideToolbarScheduler.schedule();
+		}
 		this._domNode.classList.toggle('hover', show);
 		if (this._lastStartLineNumber) {
 			this.layout(this._lastStartLineNumber);
@@ -783,7 +944,7 @@ class AccessibleDiffViewContainer implements IOverlayWidget {
 	getPosition(): IOverlayWidgetPosition | null {
 		return {
 			preference: { top: 0, left: 0 },
-			stackOridinal: 1
+			stackOrdinal: 1
 		};
 	}
 }

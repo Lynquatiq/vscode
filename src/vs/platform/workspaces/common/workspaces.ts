@@ -93,13 +93,13 @@ export function isStoredWorkspaceFolder(obj: unknown): obj is IStoredWorkspaceFo
 function isRawFileWorkspaceFolder(obj: unknown): obj is IRawFileWorkspaceFolder {
 	const candidate = obj as IRawFileWorkspaceFolder | undefined;
 
-	return typeof candidate?.path === 'string' && (!candidate.name || typeof candidate.name === 'string');
+	return typeof candidate?.path === 'string' && (candidate.name === undefined || typeof candidate.name === 'string');
 }
 
 function isRawUriWorkspaceFolder(obj: unknown): obj is IRawUriWorkspaceFolder {
 	const candidate = obj as IRawUriWorkspaceFolder | undefined;
 
-	return typeof candidate?.uri === 'string' && (!candidate.name || typeof candidate.name === 'string');
+	return typeof candidate?.uri === 'string' && (candidate.name === undefined || typeof candidate.name === 'string');
 }
 
 export type IStoredWorkspaceFolder = IRawFileWorkspaceFolder | IRawUriWorkspaceFolder;
@@ -316,16 +316,22 @@ interface ISerializedRecentlyOpened {
 
 export type RecentlyOpenedStorageData = object;
 
-function isSerializedRecentWorkspace(data: any): data is ISerializedRecentWorkspace {
-	return data.workspace && typeof data.workspace === 'object' && typeof data.workspace.id === 'string' && typeof data.workspace.configPath === 'string';
+function isSerializedRecentWorkspace(data: unknown): data is ISerializedRecentWorkspace {
+	const candidate = data as ISerializedRecentWorkspace | undefined;
+
+	return typeof candidate?.workspace === 'object' && typeof candidate.workspace.id === 'string' && typeof candidate.workspace.configPath === 'string';
 }
 
-function isSerializedRecentFolder(data: any): data is ISerializedRecentFolder {
-	return typeof data.folderUri === 'string';
+function isSerializedRecentFolder(data: unknown): data is ISerializedRecentFolder {
+	const candidate = data as ISerializedRecentFolder | undefined;
+
+	return typeof candidate?.folderUri === 'string';
 }
 
-function isSerializedRecentFile(data: any): data is ISerializedRecentFile {
-	return typeof data.fileUri === 'string';
+function isSerializedRecentFile(data: unknown): data is ISerializedRecentFile {
+	const candidate = data as ISerializedRecentFile | undefined;
+
+	return typeof candidate?.fileUri === 'string';
 }
 
 export function restoreRecentlyOpened(data: RecentlyOpenedStorageData | undefined, logService: ILogService): IRecentlyOpened {

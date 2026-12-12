@@ -6,12 +6,10 @@
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { localize } from '../../../../nls.js';
 import { MenuRegistry } from '../../../../platform/actions/common/actions.js';
-import { ILogService } from '../../../../platform/log/common/log.js';
-import { Registry } from '../../../../platform/registry/common/platform.js';
-import { IWorkbenchContribution, Extensions as WorkbenchExtensions, IWorkbenchContributionsRegistry } from '../../../common/contributions.js';
+
+import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { isProposedApiEnabled } from '../../../services/extensions/common/extensions.js';
 import { ExtensionsRegistry } from '../../../services/extensions/common/extensionsRegistry.js';
-import { LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
 import { IRemoteCodingAgent, IRemoteCodingAgentsService } from '../common/remoteCodingAgentsService.js';
 
 interface IRemoteCodingAgentExtensionPoint {
@@ -62,8 +60,10 @@ const extensionPoint = ExtensionsRegistry.registerExtensionPoint<IRemoteCodingAg
 });
 
 export class RemoteCodingAgentsContribution extends Disposable implements IWorkbenchContribution {
+
+	static readonly ID = 'workbench.contrib.remoteCodingAgents.extensionPoint';
+
 	constructor(
-		@ILogService private readonly logService: ILogService,
 		@IRemoteCodingAgentsService private readonly remoteCodingAgentsService: IRemoteCodingAgentsService
 	) {
 		super();
@@ -89,7 +89,6 @@ export class RemoteCodingAgentsContribution extends Disposable implements IWorkb
 						followUpRegex: contribution.followUpRegex,
 						when: contribution.when
 					};
-					this.logService.info(`Registering remote coding agent: ${agent.displayName} (${agent.command})`);
 					this.remoteCodingAgentsService.registerAgent(agent);
 				}
 			}
@@ -97,5 +96,4 @@ export class RemoteCodingAgentsContribution extends Disposable implements IWorkb
 	}
 }
 
-const workbenchRegistry = Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench);
-workbenchRegistry.registerWorkbenchContribution(RemoteCodingAgentsContribution, LifecyclePhase.Restored);
+registerWorkbenchContribution2(RemoteCodingAgentsContribution.ID, RemoteCodingAgentsContribution, WorkbenchPhase.AfterRestored);

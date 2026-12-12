@@ -13,10 +13,16 @@ import { IUserDataProfilesService } from '../../../../platform/userDataProfile/c
 import { IRemoteUserDataProfilesService } from '../../userDataProfile/common/remoteUserDataProfiles.js';
 import { WorkbenchMcpManagementService as BaseWorkbenchMcpManagementService, IWorkbenchMcpManagementService } from '../common/mcpWorkbenchManagementService.js';
 import { McpManagementService } from '../../../../platform/mcp/common/mcpManagementService.js';
+import { IAllowedMcpServersService } from '../../../../platform/mcp/common/mcpManagement.js';
+import { ILogService } from '../../../../platform/log/common/log.js';
+import { IMcpWorkspaceInstallTargetService } from '../common/mcpWorkspaceInstallTargetService.js';
+import { IMcpResourceScannerService } from '../../../../platform/mcp/common/mcpResourceScannerService.js';
 
 export class WorkbenchMcpManagementService extends BaseWorkbenchMcpManagementService {
 
 	constructor(
+		@IAllowedMcpServersService allowedMcpServersService: IAllowedMcpServersService,
+		@ILogService logService: ILogService,
 		@IUserDataProfileService userDataProfileService: IUserDataProfileService,
 		@IUriIdentityService uriIdentityService: IUriIdentityService,
 		@IWorkspaceContextService workspaceContextService: IWorkspaceContextService,
@@ -24,9 +30,11 @@ export class WorkbenchMcpManagementService extends BaseWorkbenchMcpManagementSer
 		@IUserDataProfilesService userDataProfilesService: IUserDataProfilesService,
 		@IRemoteUserDataProfilesService remoteUserDataProfilesService: IRemoteUserDataProfilesService,
 		@IInstantiationService instantiationService: IInstantiationService,
+		@IMcpWorkspaceInstallTargetService workspaceInstallTargetService: IMcpWorkspaceInstallTargetService,
+		@IMcpResourceScannerService mcpResourceScannerService: IMcpResourceScannerService,
 	) {
 		const mMcpManagementService = instantiationService.createInstance(McpManagementService);
-		super(mMcpManagementService, userDataProfileService, uriIdentityService, workspaceContextService, remoteAgentService, userDataProfilesService, remoteUserDataProfilesService, instantiationService);
+		super(mMcpManagementService, allowedMcpServersService, logService, userDataProfileService, uriIdentityService, workspaceContextService, remoteAgentService, userDataProfilesService, remoteUserDataProfilesService, instantiationService, workspaceInstallTargetService, mcpResourceScannerService);
 		this._register(mMcpManagementService);
 	}
 }

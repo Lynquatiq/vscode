@@ -3,14 +3,13 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import 'mocha';
 import { testPaths, type ISuiteSpec } from '../../helpers';
 import rmdirSpec from '../../../completions/upstream/rmdir';
 
 const allOptions = [
 	'-p',
 ];
-const expectedCompletions = [{ label: 'rmdir', description: (rmdirSpec as any).description }];
+const expectedCompletions = [{ label: 'rmdir', description: (rmdirSpec as Fig.Subcommand).description }];
 
 export const rmdirTestSuiteSpec: ISuiteSpec = {
 	name: 'rmdir',

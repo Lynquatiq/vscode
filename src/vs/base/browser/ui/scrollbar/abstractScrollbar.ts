@@ -29,6 +29,7 @@ export interface ScrollbarHost {
 	onMouseWheel(mouseWheelEvent: StandardWheelEvent): void;
 	onDragStart(): void;
 	onDragEnd(): void;
+	onEdgeHover(hovered: boolean): void;
 }
 
 export interface AbstractScrollbarOptions {
@@ -82,10 +83,11 @@ export abstract class AbstractScrollbar extends Widget {
 	/**
 	 * Creates the dom node for an arrow & adds it to the container
 	 */
-	protected _createArrow(opts: ScrollbarArrowOptions): void {
+	protected _createArrow(opts: ScrollbarArrowOptions): ScrollbarArrow {
 		const arrow = this._register(new ScrollbarArrow(opts));
 		this.domNode.domNode.appendChild(arrow.bgDomNode);
 		this.domNode.domNode.appendChild(arrow.domNode);
+		return arrow;
 	}
 
 	/**
@@ -191,8 +193,8 @@ export abstract class AbstractScrollbar extends Widget {
 
 	public delegatePointerDown(e: PointerEvent): void {
 		const domTop = this.domNode.domNode.getClientRects()[0].top;
-		const sliderStart = domTop + this._scrollbarState.getSliderPosition();
-		const sliderStop = domTop + this._scrollbarState.getSliderPosition() + this._scrollbarState.getSliderSize();
+		const sliderStart = domTop + this._scrollbarState.getArrowSize() + this._scrollbarState.getSliderPosition();
+		const sliderStop = sliderStart + this._scrollbarState.getSliderSize();
 		const pointerPos = this._sliderPointerPosition(e);
 		if (sliderStart <= pointerPos && pointerPos <= sliderStop) {
 			// Act as if it was a pointer down on the slider
@@ -218,14 +220,19 @@ export abstract class AbstractScrollbar extends Widget {
 			offsetY = e.pageY - domNodePosition.top;
 		}
 
-		const offset = this._pointerDownRelativePosition(offsetX, offsetY);
-		this._setDesiredScrollPositionNow(
-			this._scrollByPage
-				? this._scrollbarState.getDesiredScrollPositionFromOffsetPaged(offset)
-				: this._scrollbarState.getDesiredScrollPositionFromOffset(offset)
-		);
+		const isMouse = (e.pointerType === 'mouse');
+		const isLeftClick = (e.button === 0);
 
-		if (e.button === 0) {
+		if (isLeftClick || !isMouse) {
+			const offset = this._pointerDownRelativePosition(offsetX, offsetY);
+			this._setDesiredScrollPositionNow(
+				this._scrollByPage
+					? this._scrollbarState.getDesiredScrollPositionFromOffsetPaged(offset)
+					: this._scrollbarState.getDesiredScrollPositionFromOffset(offset)
+			);
+		}
+
+		if (isLeftClick) {
 			// left button
 			e.preventDefault();
 			this._sliderPointerDown(e);

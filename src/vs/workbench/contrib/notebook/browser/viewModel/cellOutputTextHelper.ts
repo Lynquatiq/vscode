@@ -6,7 +6,8 @@
 import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
 import { ILogService } from '../../../../../platform/log/common/log.js';
 import { NotebookTextModel } from '../../common/model/notebookTextModel.js';
-import { IOutputItemDto, isTextStreamMime } from '../../common/notebookCommon.js';
+import { IOutputItemDto } from '../../common/notebookCommon.js';
+import { isTextStreamMime } from '../../../../../base/common/mime.js';
 import { ICellOutputViewModel, ICellViewModel } from '../notebookBrowser.js';
 
 interface Error {
@@ -20,8 +21,14 @@ export function getAllOutputsText(notebook: NotebookTextModel, viewCell: ICellVi
 	for (let i = 0; i < viewCell.outputsViewModels.length; i++) {
 		const outputViewModel = viewCell.outputsViewModels[i];
 		const outputTextModel = viewCell.model.outputs[i];
+		if (!outputTextModel) {
+			continue;
+		}
 		const [mimeTypes, pick] = outputViewModel.resolveMimeTypes(notebook, undefined);
-		const mimeType = mimeTypes[pick].mimeType;
+		const mimeType = mimeTypes[pick]?.mimeType;
+		if (!mimeType) {
+			continue;
+		}
 		let buffer = outputTextModel.outputs.find(output => output.mime === mimeType);
 
 		if (!buffer || mimeType.startsWith('image')) {

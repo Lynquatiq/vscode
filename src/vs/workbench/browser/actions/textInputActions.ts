@@ -14,20 +14,41 @@ import { IClipboardService } from '../../../platform/clipboard/common/clipboardS
 import { StandardMouseEvent } from '../../../base/browser/mouseEvent.js';
 import { Event as BaseEvent } from '../../../base/common/event.js';
 import { Lazy } from '../../../base/common/lazy.js';
+import { ILogService } from '../../../platform/log/common/log.js';
 
-export function createTextInputActions(clipboardService: IClipboardService): IAction[] {
+export function createTextInputActions(clipboardService: IClipboardService, logService: ILogService): IAction[] {
 	return [
 
 		toAction({ id: 'undo', label: localize('undo', "Undo"), run: () => getActiveDocument().execCommand('undo') }),
 		toAction({ id: 'redo', label: localize('redo', "Redo"), run: () => getActiveDocument().execCommand('redo') }),
 		new Separator(),
-		toAction({ id: 'editor.action.clipboardCutAction', label: localize('cut', "Cut"), run: () => getActiveDocument().execCommand('cut') }),
-		toAction({ id: 'editor.action.clipboardCopyAction', label: localize('copy', "Copy"), run: () => getActiveDocument().execCommand('copy') }),
+		toAction({
+			id: 'editor.action.clipboardCutAction', label: localize('cut', "Cut"), run: () => {
+				logService.trace('TextInputActionsProvider#cut');
+				getActiveDocument().execCommand('cut');
+			}
+		}),
+		toAction({
+			id: 'editor.action.clipboardCopyAction', label: localize('copy', "Copy"), run: () => {
+				logService.trace('TextInputActionsProvider#copy');
+				getActiveDocument().execCommand('copy');
+			}
+		}),
 		toAction({
 			id: 'editor.action.clipboardPasteAction',
 			label: localize('paste', "Paste"),
 			run: async (element: unknown) => {
-				const clipboardText = await clipboardService.readText();
+				logService.trace('TextInputActionsProvider#paste');
+				let clipboardText: string;
+				try {
+					clipboardText = await clipboardService.readText();
+				} catch (error) {
+					logService.trace('TextInputActionsProvider#paste: reading the clipboard failed', error);
+					return;
+				}
+				if (!clipboardText) {
+					return; // nothing to paste, or the clipboard could not be read
+				}
 				if (isHTMLTextAreaElement(element) || isHTMLInputElement(element)) {
 					const selectionStart = element.selectionStart || 0;
 					const selectionEnd = element.selectionEnd || 0;
@@ -48,12 +69,13 @@ export class TextInputActionsProvider extends Disposable implements IWorkbenchCo
 
 	static readonly ID = 'workbench.contrib.textInputActionsProvider';
 
-	private readonly textInputActions = new Lazy<IAction[]>(() => createTextInputActions(this.clipboardService));
+	private readonly textInputActions = new Lazy<IAction[]>(() => createTextInputActions(this.clipboardService, this.logService));
 
 	constructor(
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
 		@IContextMenuService private readonly contextMenuService: IContextMenuService,
-		@IClipboardService private readonly clipboardService: IClipboardService
+		@IClipboardService private readonly clipboardService: IClipboardService,
+		@ILogService private readonly logService: ILogService
 	) {
 		super();
 
@@ -86,6 +108,10 @@ export class TextInputActionsProvider extends Disposable implements IWorkbenchCo
 			getAnchor: () => event,
 			getActions: () => this.textInputActions.value,
 			getActionsContext: () => target,
+			// Host the menu next to the input so that focus stays inside the input's
+			// owner (for example the quick input) while the menu is open
+			domForShadowRoot: target.parentElement ?? undefined,
+			hostAsPopover: true,
 		});
 	}
 }

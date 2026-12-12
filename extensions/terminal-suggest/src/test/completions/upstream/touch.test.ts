@@ -3,7 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import 'mocha';
 import { testPaths, type ISuiteSpec } from '../../helpers';
 import touchSpec from '../../../completions/upstream/touch';
 
@@ -17,7 +16,7 @@ const allOptions = [
 	'-r <file>',
 	'-t <timestamp>',
 ];
-const expectedCompletions = [{ label: 'touch', description: (touchSpec as any).description }];
+const expectedCompletions = [{ label: 'touch', description: (touchSpec as Fig.Subcommand).description }];
 
 export const touchTestSuiteSpec: ISuiteSpec = {
 	name: 'touch',

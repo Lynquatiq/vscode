@@ -28,11 +28,16 @@ import { getFlatActionBarActions } from '../../platform/actions/browser/menuEntr
 import { RunOnceScheduler } from '../../base/common/async.js';
 import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../base/common/lifecycle.js';
 import { LifecyclePhase, ILifecycleService, WillShutdownEvent, ShutdownReason, BeforeShutdownErrorEvent, BeforeShutdownEvent } from '../services/lifecycle/common/lifecycle.js';
+import { IUnattendedRestartService } from '../services/lifecycle/common/unattendedRestart.js';
+import { IUnattendedRestartReadinessProvider, UnattendedRestartChannelName } from '../../platform/lifecycle/common/unattendedRestart.js';
+import { RESTART_WHEN_IDLE_SETTING } from '../../platform/update/common/update.js';
+import { IMainProcessService } from '../../platform/ipc/common/mainProcessService.js';
+import { ProxyChannel } from '../../base/parts/ipc/common/ipc.js';
 import { IWorkspaceFolderCreationData } from '../../platform/workspaces/common/workspaces.js';
 import { IIntegrityService } from '../services/integrity/common/integrity.js';
 import { isWindows, isMacintosh } from '../../base/common/platform.js';
 import { IProductService } from '../../platform/product/common/productService.js';
-import { INotificationService, NotificationPriority, Severity } from '../../platform/notification/common/notification.js';
+import { INotificationService, NeverShowAgainScope, NotificationPriority, Severity } from '../../platform/notification/common/notification.js';
 import { IKeybindingService } from '../../platform/keybinding/common/keybinding.js';
 import { INativeWorkbenchEnvironmentService } from '../services/environment/electron-browser/environmentService.js';
 import { IAccessibilityService, AccessibilitySupport } from '../../platform/accessibility/common/accessibility.js';
@@ -78,6 +83,8 @@ import { ThemeIcon } from '../../base/common/themables.js';
 import { getWorkbenchContribution } from '../common/contributions.js';
 import { DynamicWorkbenchSecurityConfiguration } from '../common/configuration.js';
 import { nativeHoverDelegate } from '../../platform/hover/browser/hover.js';
+import { WINDOW_ACTIVE_BORDER, WINDOW_INACTIVE_BORDER } from '../common/theme.js';
+import { IContextMenuService } from '../../platform/contextview/browser/contextView.js';
 
 export class NativeWindow extends BaseWindow {
 
@@ -88,6 +95,8 @@ export class NativeWindow extends BaseWindow {
 	private pendingFoldersToRemove: URI[] = [];
 
 	private isDocumentedEdited = false;
+
+	private pendingWaitMarkerFiles = 0;
 
 	constructor(
 		@IEditorService private readonly editorService: IEditorService,
@@ -110,7 +119,7 @@ export class NativeWindow extends BaseWindow {
 		@IOpenerService private readonly openerService: IOpenerService,
 		@INativeHostService private readonly nativeHostService: INativeHostService,
 		@ITunnelService private readonly tunnelService: ITunnelService,
-		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
+		@IWorkbenchLayoutService layoutService: IWorkbenchLayoutService,
 		@IWorkingCopyService private readonly workingCopyService: IWorkingCopyService,
 		@IFilesConfigurationService private readonly filesConfigurationService: IFilesConfigurationService,
 		@IProductService private readonly productService: IProductService,
@@ -126,9 +135,12 @@ export class NativeWindow extends BaseWindow {
 		@IUriIdentityService private readonly uriIdentityService: IUriIdentityService,
 		@IPreferencesService private readonly preferencesService: IPreferencesService,
 		@IUtilityProcessWorkerWorkbenchService private readonly utilityProcessWorkerWorkbenchService: IUtilityProcessWorkerWorkbenchService,
-		@IHostService hostService: IHostService
+		@IHostService hostService: IHostService,
+		@IContextMenuService contextMenuService: IContextMenuService,
+		@IUnattendedRestartService private readonly unattendedRestartService: IUnattendedRestartService,
+		@IMainProcessService private readonly mainProcessService: IMainProcessService,
 	) {
-		super(mainWindow, undefined, hostService, nativeEnvironmentService);
+		super(mainWindow, undefined, hostService, nativeEnvironmentService, contextMenuService, layoutService);
 
 		this.configuredWindowZoomLevel = this.resolveConfiguredWindowZoomLevel();
 
@@ -152,7 +164,8 @@ export class NativeWindow extends BaseWindow {
 		}
 
 		// Support `runAction` event
-		ipcRenderer.on('vscode:runAction', async (event: unknown, request: INativeRunActionInWindowRequest) => {
+		ipcRenderer.on('vscode:runAction', async (event: unknown, ...argsRaw: unknown[]) => {
+			const request = argsRaw[0] as INativeRunActionInWindowRequest;
 			const args: unknown[] = request.args || [];
 
 			// If we run an action from the touchbar, we fill in the currently active resource
@@ -165,6 +178,11 @@ export class NativeWindow extends BaseWindow {
 						args.push(resource);
 					}
 				}
+			} else if (request.from === 'systemWideKeybinding') {
+				// A system-wide (OS global) keybinding runs the command with exactly the arguments
+				// configured in `keybindings.json` (already in `request.args`). We intentionally do
+				// not append a `{ from }` sentinel so that commands taking positional arguments
+				// receive the same payload they would from a regular in-window keybinding.
 			} else {
 				args.push({ from: request.from });
 			}
@@ -179,7 +197,8 @@ export class NativeWindow extends BaseWindow {
 		});
 
 		// Support runKeybinding event
-		ipcRenderer.on('vscode:runKeybinding', (event: unknown, request: INativeRunKeybindingInWindowRequest) => {
+		ipcRenderer.on('vscode:runKeybinding', (event: unknown, ...argsRaw: unknown[]) => {
+			const request = argsRaw[0] as INativeRunKeybindingInWindowRequest;
 			const activeElement = getActiveElement();
 			if (activeElement) {
 				this.keybindingService.dispatchByUserSettingsLabel(request.userSettingsLabel, activeElement);
@@ -187,7 +206,7 @@ export class NativeWindow extends BaseWindow {
 		});
 
 		// Shared Process crash reported from main
-		ipcRenderer.on('vscode:reportSharedProcessCrash', (event: unknown, error: string) => {
+		ipcRenderer.on('vscode:reportSharedProcessCrash', (event: unknown, ...argsRaw: unknown[]) => {
 			this.notificationService.prompt(
 				Severity.Error,
 				localize('sharedProcessCrash', "A shared background process terminated unexpectedly. Please restart the application to recover."),
@@ -202,16 +221,17 @@ export class NativeWindow extends BaseWindow {
 		});
 
 		// Support openFiles event for existing and new files
-		ipcRenderer.on('vscode:openFiles', (event: unknown, request: IOpenFileRequest) => { this.onOpenFiles(request); });
+		ipcRenderer.on('vscode:openFiles', (event: unknown, ...argsRaw: unknown[]) => { this.onOpenFiles(argsRaw[0] as IOpenFileRequest); });
 
 		// Support addRemoveFolders event for workspace management
-		ipcRenderer.on('vscode:addRemoveFolders', (event: unknown, request: IAddRemoveFoldersRequest) => this.onAddRemoveFoldersRequest(request));
+		ipcRenderer.on('vscode:addRemoveFolders', (event: unknown, ...argsRaw: unknown[]) => this.onAddRemoveFoldersRequest(argsRaw[0] as IAddRemoveFoldersRequest));
 
 		// Message support
-		ipcRenderer.on('vscode:showInfoMessage', (event: unknown, message: string) => this.notificationService.info(message));
+		ipcRenderer.on('vscode:showInfoMessage', (event: unknown, ...argsRaw: unknown[]) => this.notificationService.info(argsRaw[0] as string));
 
 		// Shell Environment Issue Notifications
-		ipcRenderer.on('vscode:showResolveShellEnvError', (event: unknown, message: string) => {
+		ipcRenderer.on('vscode:showResolveShellEnvError', (event: unknown, ...argsRaw: unknown[]) => {
+			const message = argsRaw[0] as string;
 			this.notificationService.prompt(
 				Severity.Error,
 				message,
@@ -230,7 +250,8 @@ export class NativeWindow extends BaseWindow {
 			);
 		});
 
-		ipcRenderer.on('vscode:showCredentialsError', (event: unknown, message: string) => {
+		ipcRenderer.on('vscode:showCredentialsError', (event: unknown, ...argsRaw: unknown[]) => {
+			const message = argsRaw[0] as string;
 			this.notificationService.prompt(
 				Severity.Error,
 				localize('keychainWriteError', "Writing login information to the keychain failed with error '{0}'.", message),
@@ -260,7 +281,7 @@ export class NativeWindow extends BaseWindow {
 			);
 		});
 
-		ipcRenderer.on('vscode:showArgvParseWarning', (event: unknown, message: string) => {
+		ipcRenderer.on('vscode:showArgvParseWarning', () => {
 			this.notificationService.prompt(
 				Severity.Warning,
 				localize("showArgvParseWarning", "The runtime arguments file 'argv.json' contains errors. Please correct them and restart."),
@@ -279,7 +300,8 @@ export class NativeWindow extends BaseWindow {
 		ipcRenderer.on('vscode:leaveFullScreen', () => setFullscreen(false, mainWindow));
 
 		// Proxy Login Dialog
-		ipcRenderer.on('vscode:openProxyAuthenticationDialog', async (event: unknown, payload: { authInfo: AuthInfo; username?: string; password?: string; replyChannel: string }) => {
+		ipcRenderer.on('vscode:openProxyAuthenticationDialog', async (event: unknown, ...argsRaw: unknown[]) => {
+			const payload = argsRaw[0] as { authInfo: AuthInfo; username?: string; password?: string; replyChannel: string };
 			const rememberCredentialsKey = 'window.rememberProxyCredentials';
 			const rememberCredentials = this.storageService.getBoolean(rememberCredentialsKey, StorageScope.APPLICATION);
 			const result = await this.dialogService.input({
@@ -321,12 +343,14 @@ export class NativeWindow extends BaseWindow {
 		});
 
 		// Accessibility support changed event
-		ipcRenderer.on('vscode:accessibilitySupportChanged', (event: unknown, accessibilitySupportEnabled: boolean) => {
+		ipcRenderer.on('vscode:accessibilitySupportChanged', (event: unknown, ...argsRaw: unknown[]) => {
+			const accessibilitySupportEnabled = argsRaw[0] as boolean;
 			this.accessibilityService.setAccessibilitySupport(accessibilitySupportEnabled ? AccessibilitySupport.Enabled : AccessibilitySupport.Disabled);
 		});
 
 		// Allow to update security settings around allowed UNC Host
-		ipcRenderer.on('vscode:configureAllowedUNCHost', async (event: unknown, host: string) => {
+		ipcRenderer.on('vscode:configureAllowedUNCHost', async (event: unknown, ...argsRaw: unknown[]) => {
+			const host = argsRaw[0] as string;
 			if (!isWindows) {
 				return; // only supported on Windows
 			}
@@ -351,17 +375,20 @@ export class NativeWindow extends BaseWindow {
 		});
 
 		// Allow to update security settings around protocol handlers
-		ipcRenderer.on('vscode:disablePromptForProtocolHandling', (event: unknown, kind: 'local' | 'remote') => {
+		ipcRenderer.on('vscode:disablePromptForProtocolHandling', (event: unknown, ...argsRaw: unknown[]) => {
+			const kind = argsRaw[0] as 'local' | 'remote';
 			const setting = kind === 'local' ? 'security.promptForLocalFileProtocolHandling' : 'security.promptForRemoteFileProtocolHandling';
 			this.configurationService.updateValue(setting, false);
 		});
 
-		// Window Zoom
+		// Window Settings
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration('window.zoomLevel') || (e.affectsConfiguration('window.zoomPerWindow') && this.configurationService.getValue('window.zoomPerWindow') === false)) {
 				this.onDidChangeConfiguredWindowZoomLevel();
 			} else if (e.affectsConfiguration('keyboard.touchbar.enabled') || e.affectsConfiguration('keyboard.touchbar.ignored')) {
 				this.updateTouchbarMenu();
+			} else if (e.affectsConfiguration('window.border')) {
+				this.updateWindowBorder();
 			}
 		}));
 
@@ -381,6 +408,17 @@ export class NativeWindow extends BaseWindow {
 		if (filesToWait) {
 			this.trackClosedWaitFiles(filesToWait.waitMarkerFileUri, coalesce(filesToWait.paths.map(path => path.fileUri)));
 		}
+
+		// Unattended restart (e.g. to apply an update while the user is away)
+		this.mainProcessService.registerChannel(UnattendedRestartChannelName, ProxyChannel.fromService({
+			canRestartUnattended: async () => ({
+				...await this.unattendedRestartService.canRestartUnattended(),
+				enabled: this.configurationService.getValue<boolean>(RESTART_WHEN_IDLE_SETTING) === true
+			})
+		} satisfies IUnattendedRestartReadinessProvider, this._store));
+		this._register(this.unattendedRestartService.registerParticipant({
+			check: () => this.pendingWaitMarkerFiles > 0 ? 'cli.waitingForEditorClose' : undefined
+		}));
 
 		// macOS OS integration: represented file name
 		if (isMacintosh) {
@@ -413,6 +451,11 @@ export class NativeWindow extends BaseWindow {
 		// Detect panel position to determine minimum width
 		this._register(this.layoutService.onDidChangePanelPosition(pos => this.onDidChangePanelPosition(positionFromString(pos))));
 		this.onDidChangePanelPosition(this.layoutService.getPanelPosition());
+
+		// Border
+		this._register(this.themeService.onDidColorThemeChange(() => this.updateWindowBorder()));
+		this._register(this.hostService.onDidChangeActiveWindow(() => this.updateWindowBorder()));
+		this._register(this.hostService.onDidChangeFocus(() => this.updateWindowBorder()));
 
 		// Lifecycle
 		this._register(this.lifecycleService.onBeforeShutdown(e => this.onBeforeShutdown(e)));
@@ -680,6 +723,9 @@ export class NativeWindow extends BaseWindow {
 		// Touchbar menu (if enabled)
 		this.updateTouchbarMenu();
 
+		// Window border
+		this.updateWindowBorder();
+
 		// Smoke Test Driver
 		if (this.environmentService.enableSmokeTestDriver) {
 			registerWindowDriver(this.instantiationService);
@@ -727,6 +773,33 @@ export class NativeWindow extends BaseWindow {
 
 					break;
 				}
+			}
+		}
+
+		// macOS 13 and 14 warning
+		if (isMacintosh) {
+			const majorVersion = this.nativeEnvironmentService.os.release.split('.')[0];
+			const eolReleases = new Map<string, string>([
+				['22', 'macOS Ventura'],
+				['23', 'macOS Sonoma'],
+			]);
+
+			if (eolReleases.has(majorVersion)) {
+				const message = localize('macoseolmessage', "{0} on {1} no longer receives updates. Consider upgrading your macOS version.", this.productService.nameLong, eolReleases.get(majorVersion));
+
+				this.notificationService.prompt(
+					Severity.Warning,
+					message,
+					[{
+						label: localize('learnMore', "Learn More"),
+						run: () => this.openerService.open(URI.parse('https://aka.ms/vscode-faq-old-macOS'))
+					}],
+					{
+						neverShowAgain: { id: `macoseol.${majorVersion}`, isSecondary: true, scope: NeverShowAgainScope.APPLICATION },
+						priority: NotificationPriority.URGENT,
+						sticky: true
+					}
+				);
 			}
 		}
 
@@ -916,6 +989,37 @@ export class NativeWindow extends BaseWindow {
 
 	//#endregion
 
+	//#region Window Border
+
+	private updateWindowBorder(): void {
+		if (!isWindows) {
+			return; // windows only
+		}
+
+		const theme = this.themeService.getColorTheme();
+
+		let activeBorder = theme.getColor(WINDOW_ACTIVE_BORDER)?.toString();
+		let inactiveBorder = theme.getColor(WINDOW_INACTIVE_BORDER)?.toString();
+
+		const borderSetting = this.configurationService.getValue<string>('window.border');
+		if (borderSetting === 'off') {
+			activeBorder = 'off';
+			inactiveBorder = undefined;
+		} else if (borderSetting === 'default') {
+			activeBorder = activeBorder ?? 'default';
+		} else if (borderSetting === 'system') {
+			activeBorder = 'default';
+			inactiveBorder = undefined;
+		} else {
+			activeBorder = borderSetting;
+			inactiveBorder = undefined;
+		}
+
+		this.nativeHostService.updateWindowAccentColor(activeBorder, inactiveBorder);
+	}
+
+	//#endregion
+
 	private onAddRemoveFoldersRequest(request: IAddRemoveFoldersRequest): void {
 
 		// Buffer all pending requests
@@ -940,7 +1044,7 @@ export class NativeWindow extends BaseWindow {
 		}
 
 		if (foldersToRemove.length) {
-			await this.workspaceEditingService.removeFolders(foldersToRemove);
+			await this.workspaceEditingService.removeFolders(foldersToRemove, { force: true });
 		}
 	}
 
@@ -971,12 +1075,17 @@ export class NativeWindow extends BaseWindow {
 	}
 
 	private async trackClosedWaitFiles(waitMarkerFile: URI, resourcesToWaitFor: URI[]): Promise<void> {
+		this.pendingWaitMarkerFiles++;
+		try {
 
-		// Wait for the resources to be closed in the text editor...
-		await this.instantiationService.invokeFunction(accessor => whenEditorClosed(accessor, resourcesToWaitFor));
+			// Wait for the resources to be closed in the text editor...
+			await this.instantiationService.invokeFunction(accessor => whenEditorClosed(accessor, resourcesToWaitFor));
 
-		// ...before deleting the wait marker file
-		await this.fileService.del(waitMarkerFile);
+			// ...before deleting the wait marker file
+			await this.fileService.del(waitMarkerFile);
+		} finally {
+			this.pendingWaitMarkerFiles--;
+		}
 	}
 
 	private async openResources(resources: Array<IResourceEditorInput | IUntitledTextResourceEditorInput>, diffMode: boolean, mergeMode: boolean): Promise<readonly IEditorPane[]> {
@@ -1132,7 +1241,7 @@ class ZoomStatusEntry extends Disposable {
 		const zoomOutAction: Action = disposables.add(new Action('workbench.action.zoomOut', localize('zoomOut', "Zoom Out"), ThemeIcon.asClassName(Codicon.remove), true, () => this.commandService.executeCommand(zoomOutAction.id)));
 		const zoomInAction: Action = disposables.add(new Action('workbench.action.zoomIn', localize('zoomIn', "Zoom In"), ThemeIcon.asClassName(Codicon.plus), true, () => this.commandService.executeCommand(zoomInAction.id)));
 		const zoomResetAction: Action = disposables.add(new Action('workbench.action.zoomReset', localize('zoomReset', "Reset"), undefined, true, () => this.commandService.executeCommand(zoomResetAction.id)));
-		zoomResetAction.tooltip = localize('zoomResetLabel', "{0} ({1})", zoomResetAction.label, this.keybindingService.lookupKeybinding(zoomResetAction.id)?.getLabel());
+		zoomResetAction.tooltip = this.keybindingService.appendKeybinding(zoomResetAction.label, zoomResetAction.id);
 		const zoomSettingsAction: Action = disposables.add(new Action('workbench.action.openSettings', localize('zoomSettings', "Settings"), ThemeIcon.asClassName(Codicon.settingsGear), true, () => this.commandService.executeCommand(zoomSettingsAction.id, 'window.zoom')));
 		const zoomLevelLabel = disposables.add(new Action('zoomLabel', undefined, undefined, false));
 

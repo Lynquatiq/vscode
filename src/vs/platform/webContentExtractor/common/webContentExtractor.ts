@@ -11,10 +11,27 @@ import { createDecorator } from '../../instantiation/common/instantiation.js';
 export const IWebContentExtractorService = createDecorator<IWebContentExtractorService>('IWebContentExtractorService');
 export const ISharedWebContentExtractorService = createDecorator<ISharedWebContentExtractorService>('ISharedWebContentExtractorService');
 
+export interface IWebContentExtractorOptions {
+	/**
+	 * Whether to allow cross-authority redirects on the web content.
+	 * 'false' by default.
+	 */
+	followRedirects?: boolean;
+
+	/**
+	 * List of trusted domain patterns for redirect validation.
+	 */
+	trustedDomains?: string[];
+}
+
+export type WebContentExtractResult =
+	| { status: 'ok'; result: string; title?: string }
+	| { status: 'error'; error: string; statusCode?: number; result?: string; title?: string }
+	| { status: 'redirect'; toURI: URI };
 
 export interface IWebContentExtractorService {
 	_serviceBrand: undefined;
-	extract(uri: URI[]): Promise<string[]>;
+	extract(uri: URI[], options?: IWebContentExtractorOptions): Promise<WebContentExtractResult[]>;
 }
 
 /*
@@ -23,6 +40,8 @@ export interface IWebContentExtractorService {
 export interface ISharedWebContentExtractorService {
 	_serviceBrand: undefined;
 	readImage(uri: URI, token: CancellationToken): Promise<VSBuffer | undefined>;
+	/** Reads image bytes and their MIME type without renderer CORS restrictions; undefined means unavailable on this platform or cancelled. */
+	readImageWithMetadata(uri: URI, token: CancellationToken): Promise<{ data: VSBuffer; mimeType: string } | undefined>;
 }
 
 /**
@@ -33,7 +52,7 @@ export interface ISharedWebContentExtractorService {
 export class NullWebContentExtractorService implements IWebContentExtractorService {
 	_serviceBrand: undefined;
 
-	extract(_uri: URI[]): Promise<string[]> {
+	extract(_uri: URI[]): Promise<WebContentExtractResult[]> {
 		throw new Error('Not implemented');
 	}
 }
@@ -42,5 +61,8 @@ export class NullSharedWebContentExtractorService implements ISharedWebContentEx
 	_serviceBrand: undefined;
 	readImage(_uri: URI, _token: CancellationToken): Promise<VSBuffer | undefined> {
 		throw new Error('Not implemented');
+	}
+	async readImageWithMetadata(_uri: URI, _token: CancellationToken): Promise<undefined> {
+		return undefined;
 	}
 }

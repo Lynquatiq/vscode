@@ -3,7 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import 'mocha';
 import { testPaths, type ISuiteSpec } from '../../helpers';
 import echoSpec from '../../../completions/upstream/echo';
 
@@ -12,7 +11,7 @@ const allOptions = [
 	'-e',
 	'-n',
 ];
-const echoExpectedCompletions = [{ label: 'echo', description: (echoSpec as any).description }];
+const echoExpectedCompletions = [{ label: 'echo', description: (echoSpec as Fig.Subcommand).description }];
 export const echoTestSuiteSpec: ISuiteSpec = {
 	name: 'echo',
 	completionSpecs: echoSpec,

@@ -15,7 +15,8 @@ import { IEditor } from '../../../../editor/common/editorCommon.js';
 import { AbstractEditorCommandsQuickAccessProvider } from '../../../../editor/contrib/quickAccess/browser/commandsQuickAccess.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { isLocalizedString } from '../../../../platform/action/common/action.js';
-import { Action2, IMenuService, MenuId, MenuItemAction, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
+import { Action2, MenuId } from '../../../../platform/actions/common/actions.js';
+import { getEnabledMenuItems } from '../../../../platform/actions/common/menuService.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationChangeEvent, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
@@ -30,16 +31,16 @@ import { IQuickInputService, IQuickPickSeparator } from '../../../../platform/qu
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IWorkbenchQuickAccessConfiguration } from '../../../browser/quickaccess.js';
-import { CHAT_OPEN_ACTION_ID } from '../../chat/browser/actions/chatActions.js';
-import { ASK_QUICK_QUESTION_ACTION_ID } from '../../chat/browser/actions/chatQuickInputActions.js';
-import { IChatAgentService } from '../../chat/common/chatAgents.js';
-import { ChatAgentLocation } from '../../chat/common/constants.js';
 import { CommandInformationResult, IAiRelatedInformationService, RelatedInformationType } from '../../../services/aiRelatedInformation/common/aiRelatedInformation.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { createKeybindingCommandQuery } from '../../../services/preferences/browser/keybindingsEditorModel.js';
 import { IPreferencesService } from '../../../services/preferences/common/preferences.js';
+import { CHAT_OPEN_ACTION_ID } from '../../chat/browser/actions/chatActions.js';
+import { ASK_QUICK_QUESTION_ACTION_ID } from '../../chat/browser/actions/chatQuickInputActions.js';
+import { IChatAgentService } from '../../chat/common/participants/chatAgents.js';
+import { ChatAgentLocation } from '../../chat/common/constants.js';
 
 export class CommandsQuickAccessProvider extends AbstractEditorCommandsQuickAccessProvider {
 
@@ -66,7 +67,6 @@ export class CommandsQuickAccessProvider extends AbstractEditorCommandsQuickAcce
 
 	constructor(
 		@IEditorService private readonly editorService: IEditorService,
-		@IMenuService private readonly menuService: IMenuService,
 		@IExtensionService extensionService: IExtensionService,
 		@IInstantiationService instantiationService: IInstantiationService,
 		@IKeybindingService keybindingService: IKeybindingService,
@@ -98,6 +98,7 @@ export class CommandsQuickAccessProvider extends AbstractEditorCommandsQuickAcce
 
 		return {
 			preserveInput: commandPaletteConfig.preserveInput,
+			showAskInChat: commandPaletteConfig.showAskInChat,
 			experimental: commandPaletteConfig.experimental
 		};
 	}
@@ -158,29 +159,39 @@ export class CommandsQuickAccessProvider extends AbstractEditorCommandsQuickAcce
 			return [];
 		}
 
-		let additionalPicks;
-
+		let additionalPicks: (ICommandQuickPick | IQuickPickSeparator)[] = [];
 		try {
 			// Wait a bit to see if the user is still typing
 			await timeout(CommandsQuickAccessProvider.AI_RELATED_INFORMATION_DEBOUNCE, token);
 			additionalPicks = await this.getRelatedInformationPicks(allPicks, picksSoFar, filter, token);
 		} catch (e) {
-			return [];
+			// Ignore and continue to add "Ask in Chat" option
 		}
 
-		if (picksSoFar.length || additionalPicks.length) {
-			additionalPicks.push({
-				type: 'separator'
-			});
-		}
+		// If enabled in settings, add "Ask in Chat" option after a separator (if needed).
+		if (this.configuration.showAskInChat) {
+			const defaultAgent = this.chatAgentService.getDefaultAgent(ChatAgentLocation.Chat);
+			if (defaultAgent) {
+				if (picksSoFar.length || additionalPicks.length) {
+					additionalPicks.push({
+						type: 'separator'
+					});
+				}
 
-		const defaultAgent = this.chatAgentService.getDefaultAgent(ChatAgentLocation.Panel);
-		if (defaultAgent) {
-			additionalPicks.push({
-				label: localize('askXInChat', "Ask {0}: {1}", defaultAgent.fullName, filter),
-				commandId: this.configuration.experimental.askChatLocation === 'quickChat' ? ASK_QUICK_QUESTION_ACTION_ID : CHAT_OPEN_ACTION_ID,
-				args: [filter]
-			});
+				additionalPicks.push({
+					label: localize('commandsQuickAccess.askInChat', "Ask in Chat: {0}", filter),
+					commandId: this.configuration.experimental.askChatLocation === 'quickChat' ? ASK_QUICK_QUESTION_ACTION_ID : CHAT_OPEN_ACTION_ID,
+					args: [filter],
+					buttons: [{
+						iconClass: ThemeIcon.asClassName(Codicon.gear),
+						tooltip: localize('commandsQuickAccess.configureAskInChatSetting', "Configure visibility"),
+					}],
+					trigger: () => {
+						void this.preferencesService.openSettings({ jsonEditor: false, query: 'workbench.commandPalette.showAskInChat' });
+						return TriggerAction.CLOSE_PICKER;
+					},
+				});
+			}
 		}
 
 		return additionalPicks;
@@ -215,40 +226,38 @@ export class CommandsQuickAccessProvider extends AbstractEditorCommandsQuickAcce
 	private getGlobalCommandPicks(): ICommandQuickPick[] {
 		const globalCommandPicks: ICommandQuickPick[] = [];
 		const scopedContextKeyService = this.editorService.activeEditorPane?.scopedContextKeyService || this.editorGroupService.activeGroup.scopedContextKeyService;
-		const globalCommandsMenu = this.menuService.getMenuActions(MenuId.CommandPalette, scopedContextKeyService);
-		const globalCommandsMenuActions = globalCommandsMenu
-			.reduce((r, [, actions]) => [...r, ...actions], <Array<MenuItemAction | SubmenuItemAction | string>>[])
-			.filter(action => action instanceof MenuItemAction && action.enabled) as MenuItemAction[];
 
-		for (const action of globalCommandsMenuActions) {
+		// The commands only, creating menu actions for thousands of them on every query is expensive
+		for (const { command } of getEnabledMenuItems(MenuId.CommandPalette, scopedContextKeyService)) {
 
 			// Label
-			let label = (typeof action.item.title === 'string' ? action.item.title : action.item.title.value) || action.item.id;
+			let label = (typeof command.title === 'string' ? command.title : command.title.value) || command.id;
 
 			// Category
-			const category = typeof action.item.category === 'string' ? action.item.category : action.item.category?.value;
+			const category = typeof command.category === 'string' ? command.category : command.category?.value;
 			if (category) {
 				label = localize('commandWithCategory', "{0}: {1}", category, label);
 			}
 
 			// Alias
-			const aliasLabel = typeof action.item.title !== 'string' ? action.item.title.original : undefined;
-			const aliasCategory = (category && action.item.category && typeof action.item.category !== 'string') ? action.item.category.original : undefined;
+			const aliasLabel = typeof command.title !== 'string' ? command.title.original : undefined;
+			const aliasCategory = (category && command.category && typeof command.category !== 'string') ? command.category.original : undefined;
 			const commandAlias = (aliasLabel && category) ?
 				aliasCategory ? `${aliasCategory}: ${aliasLabel}` : `${category}: ${aliasLabel}` :
 				aliasLabel;
 
-			const metadataDescription = action.item.metadata?.description;
+			const metadataDescription = command.metadata?.description;
 			const commandDescription = metadataDescription === undefined || isLocalizedString(metadataDescription)
 				? metadataDescription
 				// TODO: this type will eventually not be a string and when that happens, this should simplified.
 				: { value: metadataDescription, original: metadataDescription };
 			globalCommandPicks.push({
-				commandId: action.item.id,
-				commandWhen: action.item.precondition?.serialize(),
+				commandId: command.id,
+				commandWhen: command.precondition?.serialize(),
 				commandAlias,
 				label: stripIcons(label),
 				commandDescription,
+				commandCategory: category,
 			});
 		}
 

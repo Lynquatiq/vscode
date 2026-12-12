@@ -32,7 +32,7 @@ export enum Selector {
 }
 
 /**
- * Terminal commands that accept a value in a quick input.
+ * Terminal commands that accept a value in an interactive picker.
  */
 export enum TerminalCommandIdWithValue {
 	Rename = 'workbench.action.terminal.rename',
@@ -84,10 +84,9 @@ export class Terminal {
 		const keepOpen = commandId === TerminalCommandId.Join;
 		await this.quickaccess.runCommand(commandId, { keepOpen });
 		if (keepOpen) {
-			await this.code.sendKeybinding('enter');
-			// TODO https://github.com/microsoft/vscode/issues/242535
-			await wait(100);
-			await this.quickinput.waitForQuickInputClosed();
+			await this.code.dispatchKeybinding('enter', async () => {
+				await this.quickinput.waitForQuickInputClosed();
+			});
 		}
 		switch (commandId) {
 			case TerminalCommandId.Show:
@@ -109,7 +108,20 @@ export class Terminal {
 		}
 	}
 
-	async runCommandWithValue(commandId: TerminalCommandIdWithValue, value?: string, altKey?: boolean): Promise<void> {
+	async runCommandWithValue(commandId: TerminalCommandIdWithValue, value?: string, options?: { altKey?: boolean; useAppearanceCustomization?: boolean }): Promise<void> {
+		if (options?.useAppearanceCustomization) {
+			if (commandId !== TerminalCommandIdWithValue.ChangeColor || !value) {
+				throw new Error('Appearance customization automation only supports choosing a preset color');
+			}
+			await this.quickaccess.runCommand(commandId);
+			const editor = '.appearance-editor';
+			// Presets are named by their accessible label, for example "Cyan" for the bright cyan preset
+			await this.code.waitAndClick(`${editor} .appearance-swatches .appearance-swatch[aria-label=${JSON.stringify(value)}]`);
+			// Changes are staged until the editor's Save button is pressed; Escape discards them.
+			await this.code.waitAndClick(`${editor} .appearance-editor-footer .monaco-button:not(.secondary)`);
+			await this.code.waitForElement(editor, element => !element);
+			return;
+		}
 		const keepOpen = !!value || commandId === TerminalCommandIdWithValue.NewWithProfile || commandId === TerminalCommandIdWithValue.Rename || (commandId === TerminalCommandIdWithValue.SelectDefaultProfile && value !== 'PowerShell');
 		await this.quickaccess.runCommand(commandId, { keepOpen });
 		// Running the command should hide the quick input in the following frame, this next wait
@@ -121,14 +133,16 @@ export class Terminal {
 			await this.quickinput.type(value);
 		} else if (commandId === TerminalCommandIdWithValue.Rename) {
 			// Reset
-			await this.code.sendKeybinding('Backspace');
-			// TODO https://github.com/microsoft/vscode/issues/242535
-			await wait(100);
+			await this.code.dispatchKeybinding('Backspace', async () => {
+				// TODO https://github.com/microsoft/vscode/issues/242535
+				await wait(100);
+			});
 		}
 		await this.code.wait(100);
-		await this.code.sendKeybinding(altKey ? 'Alt+Enter' : 'enter');
-		// TODO https://github.com/microsoft/vscode/issues/242535
-		await wait(100);
+		await this.code.dispatchKeybinding(options?.altKey ? 'Alt+Enter' : 'enter', async () => {
+			// TODO https://github.com/microsoft/vscode/issues/242535
+			await wait(100);
+		});
 		await this.quickinput.waitForQuickInputClosed();
 		if (commandId === TerminalCommandIdWithValue.NewWithProfile) {
 			await this._waitForTerminal();
@@ -138,9 +152,10 @@ export class Terminal {
 	async runCommandInTerminal(commandText: string, skipEnter?: boolean): Promise<void> {
 		await this.code.writeInTerminal(Selector.Xterm, commandText);
 		if (!skipEnter) {
-			await this.code.sendKeybinding('enter');
-			// TODO https://github.com/microsoft/vscode/issues/242535
-			await wait(100);
+			await this.code.dispatchKeybinding('enter', async () => {
+				// TODO https://github.com/microsoft/vscode/issues/242535
+				await wait(100);
+			});
 		}
 	}
 
@@ -310,6 +325,7 @@ export class Terminal {
 	}
 
 	async getPage(): Promise<any> {
+		// eslint-disable-next-line local/code-no-any-casts
 		return (this.code.driver as any).page;
 	}
 

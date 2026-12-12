@@ -4,12 +4,15 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Emitter, Event } from '../../../base/common/event.js';
-import { Disposable } from '../../../base/common/lifecycle.js';
 import { cloneAndChange } from '../../../base/common/objects.js';
 import { URI, UriComponents } from '../../../base/common/uri.js';
 import { DefaultURITransformer, IURITransformer, transformAndReviveIncomingURIs } from '../../../base/common/uriIpc.js';
 import { IChannel, IServerChannel } from '../../../base/parts/ipc/common/ipc.js';
-import { DidUninstallMcpServerEvent, IGalleryMcpServer, ILocalMcpServer, IMcpManagementService, IInstallableMcpServer, InstallMcpServerEvent, InstallMcpServerResult, InstallOptions, UninstallMcpServerEvent, UninstallOptions } from './mcpManagement.js';
+import { FileOperationError, FileOperationResult } from '../../files/common/files.js';
+import { ILogService } from '../../log/common/log.js';
+import { RemoteAgentConnectionContext } from '../../remote/common/remoteAgentEnvironment.js';
+import { DidUninstallMcpServerEvent, IGalleryMcpServer, ILocalMcpServer, IMcpManagementService, IInstallableMcpServer, InstallMcpServerEvent, InstallMcpServerResult, InstallOptions, UninstallMcpServerEvent, UninstallOptions, IAllowedMcpServersService } from './mcpManagement.js';
+import { AbstractMcpManagementService } from './mcpManagementService.js';
 
 function transformIncomingURI(uri: UriComponents, transformer: IURITransformer | null): URI;
 function transformIncomingURI(uri: UriComponents | undefined, transformer: IURITransformer | null): URI | undefined;
@@ -24,6 +27,30 @@ function transformIncomingServer(mcpServer: ILocalMcpServer, transformer: IURITr
 	return { ...transformed, ...{ manifest } };
 }
 
+const fileOperationErrorNamePrefix = 'FileOperationError:';
+
+function toIpcError(error: unknown): unknown {
+	if (error instanceof FileOperationError) {
+		const serialized = new Error(error.message);
+		serialized.name = `${fileOperationErrorNamePrefix}${error.fileOperationResult}`;
+		serialized.stack = error.stack;
+		return serialized;
+	}
+	return error;
+}
+
+function fromIpcError(error: unknown): unknown {
+	if (error instanceof Error && error.name.startsWith(fileOperationErrorNamePrefix)) {
+		const result = Number(error.name.slice(fileOperationErrorNamePrefix.length));
+		if (Number.isInteger(result)) {
+			const revived = new FileOperationError(error.message, result as FileOperationResult);
+			revived.stack = error.stack;
+			return revived;
+		}
+	}
+	return error;
+}
+
 function transformIncomingOptions<O extends { mcpResource?: UriComponents }>(options: O | undefined, transformer: IURITransformer | null): O | undefined {
 	return options?.mcpResource ? transformAndReviveIncomingURIs(options, transformer ?? DefaultURITransformer) : options;
 }
@@ -36,28 +63,28 @@ function transformOutgoingURI(uri: URI, transformer: IURITransformer | null): UR
 	return transformer ? transformer.transformOutgoingURI(uri) : uri;
 }
 
-export class McpManagementChannel implements IServerChannel {
+export class McpManagementChannel<TContext = RemoteAgentConnectionContext | string> implements IServerChannel<TContext> {
 	readonly onInstallMcpServer: Event<InstallMcpServerEvent>;
 	readonly onDidInstallMcpServers: Event<readonly InstallMcpServerResult[]>;
 	readonly onDidUpdateMcpServers: Event<readonly InstallMcpServerResult[]>;
 	readonly onUninstallMcpServer: Event<UninstallMcpServerEvent>;
 	readonly onDidUninstallMcpServer: Event<DidUninstallMcpServerEvent>;
 
-	constructor(private service: IMcpManagementService, private getUriTransformer: (requestContext: any) => IURITransformer | null) {
-		this.onInstallMcpServer = Event.buffer(service.onInstallMcpServer, true);
-		this.onDidInstallMcpServers = Event.buffer(service.onDidInstallMcpServers, true);
-		this.onDidUpdateMcpServers = Event.buffer(service.onDidUpdateMcpServers, true);
-		this.onUninstallMcpServer = Event.buffer(service.onUninstallMcpServer, true);
-		this.onDidUninstallMcpServer = Event.buffer(service.onDidUninstallMcpServer, true);
+	constructor(private service: IMcpManagementService, private getUriTransformer: (requestContext: TContext) => IURITransformer | null) {
+		this.onInstallMcpServer = Event.buffer(service.onInstallMcpServer, 'onInstallMcpServer', true);
+		this.onDidInstallMcpServers = Event.buffer(service.onDidInstallMcpServers, 'onDidInstallMcpServers', true);
+		this.onDidUpdateMcpServers = Event.buffer(service.onDidUpdateMcpServers, 'onDidUpdateMcpServers', true);
+		this.onUninstallMcpServer = Event.buffer(service.onUninstallMcpServer, 'onUninstallMcpServer', true);
+		this.onDidUninstallMcpServer = Event.buffer(service.onDidUninstallMcpServer, 'onDidUninstallMcpServer', true);
 	}
 
-	listen(context: any, event: string): Event<any> {
+	listen<T>(context: TContext, event: string): Event<T> {
 		const uriTransformer = this.getUriTransformer(context);
 		switch (event) {
 			case 'onInstallMcpServer': {
 				return Event.map<InstallMcpServerEvent, InstallMcpServerEvent>(this.onInstallMcpServer, event => {
 					return { ...event, mcpResource: transformOutgoingURI(event.mcpResource, uriTransformer) };
-				});
+				}) as Event<T>;
 			}
 			case 'onDidInstallMcpServers': {
 				return Event.map<readonly InstallMcpServerResult[], readonly InstallMcpServerResult[]>(this.onDidInstallMcpServers, results =>
@@ -65,7 +92,7 @@ export class McpManagementChannel implements IServerChannel {
 						...i,
 						local: i.local ? transformOutgoingExtension(i.local, uriTransformer) : i.local,
 						mcpResource: transformOutgoingURI(i.mcpResource, uriTransformer)
-					})));
+					}))) as Event<T>;
 			}
 			case 'onDidUpdateMcpServers': {
 				return Event.map<readonly InstallMcpServerResult[], readonly InstallMcpServerResult[]>(this.onDidUpdateMcpServers, results =>
@@ -73,41 +100,50 @@ export class McpManagementChannel implements IServerChannel {
 						...i,
 						local: i.local ? transformOutgoingExtension(i.local, uriTransformer) : i.local,
 						mcpResource: transformOutgoingURI(i.mcpResource, uriTransformer)
-					})));
+					}))) as Event<T>;
 			}
 			case 'onUninstallMcpServer': {
 				return Event.map<UninstallMcpServerEvent, UninstallMcpServerEvent>(this.onUninstallMcpServer, event => {
 					return { ...event, mcpResource: transformOutgoingURI(event.mcpResource, uriTransformer) };
-				});
+				}) as Event<T>;
 			}
 			case 'onDidUninstallMcpServer': {
 				return Event.map<DidUninstallMcpServerEvent, DidUninstallMcpServerEvent>(this.onDidUninstallMcpServer, event => {
 					return { ...event, mcpResource: transformOutgoingURI(event.mcpResource, uriTransformer) };
-				});
+				}) as Event<T>;
 			}
 		}
 
 		throw new Error('Invalid listen');
 	}
 
-	async call(context: any, command: string, args?: any): Promise<any> {
+	async call<T>(context: TContext, command: string, args?: unknown): Promise<T> {
 		const uriTransformer: IURITransformer | null = this.getUriTransformer(context);
+		const argsArray = Array.isArray(args) ? args : [];
 		switch (command) {
 			case 'getInstalled': {
-				const mcpServers = await this.service.getInstalled(transformIncomingURI(args[0], uriTransformer));
-				return mcpServers.map(e => transformOutgoingExtension(e, uriTransformer));
+				const mcpServers = await this.service.getInstalled(transformIncomingURI(argsArray[0], uriTransformer));
+				return mcpServers.map(e => transformOutgoingExtension(e, uriTransformer)) as T;
 			}
 			case 'install': {
-				return this.service.install(args[0], transformIncomingOptions(args[1], uriTransformer));
+				try {
+					return await this.service.install(argsArray[0], transformIncomingOptions(argsArray[1], uriTransformer)) as T;
+				} catch (error) {
+					throw toIpcError(error);
+				}
 			}
 			case 'installFromGallery': {
-				return this.service.installFromGallery(args[0], transformIncomingOptions(args[1], uriTransformer));
+				try {
+					return await this.service.installFromGallery(argsArray[0], transformIncomingOptions(argsArray[1], uriTransformer)) as T;
+				} catch (error) {
+					throw toIpcError(error);
+				}
 			}
 			case 'uninstall': {
-				return this.service.uninstall(transformIncomingServer(args[0], uriTransformer), transformIncomingOptions(args[1], uriTransformer));
+				return this.service.uninstall(transformIncomingServer(argsArray[0], uriTransformer), transformIncomingOptions(argsArray[1], uriTransformer)) as T;
 			}
 			case 'updateMetadata': {
-				return this.service.updateMetadata(transformIncomingServer(args[0], uriTransformer), args[1], transformIncomingURI(args[2], uriTransformer));
+				return this.service.updateMetadata(transformIncomingServer(argsArray[0], uriTransformer), argsArray[1], transformIncomingURI(argsArray[2], uriTransformer)) as T;
 			}
 		}
 
@@ -115,7 +151,7 @@ export class McpManagementChannel implements IServerChannel {
 	}
 }
 
-export class McpManagementChannelClient extends Disposable implements IMcpManagementService {
+export class McpManagementChannelClient extends AbstractMcpManagementService implements IMcpManagementService {
 
 	declare readonly _serviceBrand: undefined;
 
@@ -134,8 +170,12 @@ export class McpManagementChannelClient extends Disposable implements IMcpManage
 	private readonly _onDidUpdateMcpServers = this._register(new Emitter<InstallMcpServerResult[]>());
 	get onDidUpdateMcpServers() { return this._onDidUpdateMcpServers.event; }
 
-	constructor(private readonly channel: IChannel) {
-		super();
+	constructor(
+		private readonly channel: IChannel,
+		@IAllowedMcpServersService allowedMcpServersService: IAllowedMcpServersService,
+		@ILogService logService: ILogService
+	) {
+		super(allowedMcpServersService, logService);
 		this._register(this.channel.listen<InstallMcpServerEvent>('onInstallMcpServer')(e => this._onInstallMcpServer.fire(({ ...e, mcpResource: transformIncomingURI(e.mcpResource, null) }))));
 		this._register(this.channel.listen<readonly InstallMcpServerResult[]>('onDidInstallMcpServers')(results => this._onDidInstallMcpServers.fire(results.map(e => ({ ...e, local: e.local ? transformIncomingServer(e.local, null) : e.local, mcpResource: transformIncomingURI(e.mcpResource, null) })))));
 		this._register(this.channel.listen<readonly InstallMcpServerResult[]>('onDidUpdateMcpServers')(results => this._onDidUpdateMcpServers.fire(results.map(e => ({ ...e, local: e.local ? transformIncomingServer(e.local, null) : e.local, mcpResource: transformIncomingURI(e.mcpResource, null) })))));
@@ -143,12 +183,22 @@ export class McpManagementChannelClient extends Disposable implements IMcpManage
 		this._register(this.channel.listen<DidUninstallMcpServerEvent>('onDidUninstallMcpServer')(e => this._onDidUninstallMcpServer.fire(({ ...e, mcpResource: transformIncomingURI(e.mcpResource, null) }))));
 	}
 
-	install(server: IInstallableMcpServer, options?: InstallOptions): Promise<ILocalMcpServer> {
-		return Promise.resolve(this.channel.call<ILocalMcpServer>('install', [server, options])).then(local => transformIncomingServer(local, null));
+	async install(server: IInstallableMcpServer, options?: InstallOptions): Promise<ILocalMcpServer> {
+		try {
+			const local = await this.channel.call<ILocalMcpServer>('install', [server, options]);
+			return transformIncomingServer(local, null);
+		} catch (error) {
+			throw fromIpcError(error);
+		}
 	}
 
-	installFromGallery(extension: IGalleryMcpServer, installOptions?: InstallOptions): Promise<ILocalMcpServer> {
-		return Promise.resolve(this.channel.call<ILocalMcpServer>('installFromGallery', [extension, installOptions])).then(local => transformIncomingServer(local, null));
+	async installFromGallery(extension: IGalleryMcpServer, installOptions?: InstallOptions): Promise<ILocalMcpServer> {
+		try {
+			const local = await this.channel.call<ILocalMcpServer>('installFromGallery', [extension, installOptions]);
+			return transformIncomingServer(local, null);
+		} catch (error) {
+			throw fromIpcError(error);
+		}
 	}
 
 	uninstall(extension: ILocalMcpServer, options?: UninstallOptions): Promise<void> {

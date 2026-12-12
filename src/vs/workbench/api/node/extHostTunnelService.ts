@@ -25,6 +25,7 @@ import { IExtHostRpcService } from '../common/extHostRpcService.js';
 import { ExtHostTunnelService } from '../common/extHostTunnelService.js';
 import { CandidatePort, parseAddress } from '../../services/remote/common/tunnelModel.js';
 import * as vscode from 'vscode';
+import { IExtHostConfiguration } from '../common/extHostConfiguration.js';
 
 export function getSockets(stdout: string): Record<string, { pid: number; socket: number }> {
 	const lines = stdout.trim().split('\n');
@@ -181,12 +182,14 @@ export class NodeExtHostTunnelService extends ExtHostTunnelService {
 	private _initialCandidates: CandidatePort[] | undefined = undefined;
 	private _foundRootPorts: Map<number, CandidatePort & { ppid: number }> = new Map();
 	private _candidateFindingEnabled: boolean = false;
+	private _managedAuthority: vscode.ManagedResolvedAuthority | undefined;
 
 	constructor(
 		@IExtHostRpcService extHostRpc: IExtHostRpcService,
 		@IExtHostInitDataService private readonly initData: IExtHostInitDataService,
 		@ILogService logService: ILogService,
 		@ISignService private readonly signService: ISignService,
+		@IExtHostConfiguration private readonly configurationService: IExtHostConfiguration,
 	) {
 		super(extHostRpc, initData, logService);
 		if (isLinux && initData.remote.isRemote && initData.remote.authority) {
@@ -312,7 +315,18 @@ export class NodeExtHostTunnelService extends ExtHostTunnelService {
 		});
 	}
 
+	private async defaultTunnelHost(): Promise<string> {
+		const settingValue = (await this.configurationService.getConfigProvider()).getConfiguration('remote').get('localPortHost');
+		return (!settingValue || settingValue === 'localhost') ? '127.0.0.1' : '0.0.0.0';
+	}
+
 	protected override makeManagedTunnelFactory(authority: vscode.ManagedResolvedAuthority): vscode.RemoteAuthorityResolver['tunnelFactory'] {
+		// The authority is resolved again when the remote reconnects. Forwarded ports outlive that,
+		// so they must connect through the latest authority rather than the one they were created with.
+		this._managedAuthority = authority;
+		const getAuthority = () => this._managedAuthority ?? authority;
+		// A connection must be made through the authority whose connection token it sends, even if the remote reconnects in between.
+		const connectionAuthorities = new WeakMap<ManagedRemoteConnection, vscode.ManagedResolvedAuthority>();
 		return async (tunnelOptions) => {
 			const t = new NodeRemoteTunnel(
 				{
@@ -324,8 +338,8 @@ export class NodeExtHostTunnelService extends ExtHostTunnelService {
 					// the connection identification that the renderer process uses
 					remoteSocketFactoryService: {
 						_serviceBrand: undefined,
-						async connect(_connectTo: ManagedRemoteConnection, path: string, query: string, debugLabel: string): Promise<ISocket> {
-							const result = await authority.makeConnection();
+						async connect(connectTo: ManagedRemoteConnection, path: string, query: string, debugLabel: string): Promise<ISocket> {
+							const result = await (connectionAuthorities.get(connectTo) ?? getAuthority()).makeConnection();
 							return ExtHostManagedSocket.connect(result, path, query, debugLabel);
 						},
 						register() {
@@ -334,21 +348,29 @@ export class NodeExtHostTunnelService extends ExtHostTunnelService {
 					},
 					addressProvider: {
 						getAddress() {
+							const connectTo = new ManagedRemoteConnection(0);
+							const connectionAuthority = getAuthority();
+							connectionAuthorities.set(connectTo, connectionAuthority);
 							return Promise.resolve({
-								connectTo: new ManagedRemoteConnection(0),
-								connectionToken: authority.connectionToken,
+								connectTo,
+								connectionToken: connectionAuthority.connectionToken,
 							});
 						},
 					},
 					signService: this.signService,
 				},
-				'localhost',
+				await this.defaultTunnelHost(),
 				tunnelOptions.remoteAddress.host || 'localhost',
 				tunnelOptions.remoteAddress.port,
 				tunnelOptions.localAddressPort,
 			);
 
-			await t.waitForReady();
+			try {
+				await t.waitForReady();
+			} catch (error) {
+				t.dispose();
+				throw error;
+			}
 
 			const disposeEmitter = new Emitter<void>();
 
@@ -366,7 +388,7 @@ export class NodeExtHostTunnelService extends ExtHostTunnelService {
 	}
 }
 
-class ExtHostManagedSocket extends ManagedSocket {
+export class ExtHostManagedSocket extends ManagedSocket {
 	public static connect(
 		passing: vscode.ManagedMessagePassing,
 		path: string, query: string, debugLabel: string,

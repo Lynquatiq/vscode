@@ -7,10 +7,10 @@ import type * as vscode from 'vscode';
 import { asArray, coalesce, isFalsyOrEmpty, isNonEmptyArray } from '../../../base/common/arrays.js';
 import { raceCancellationError } from '../../../base/common/async.js';
 import { VSBuffer } from '../../../base/common/buffer.js';
-import { CancellationToken } from '../../../base/common/cancellation.js';
-import { NotImplementedError, isCancellationError } from '../../../base/common/errors.js';
+import { CancellationToken, CancellationTokenSource } from '../../../base/common/cancellation.js';
+import { CancellationError, NotImplementedError, isCancellationError } from '../../../base/common/errors.js';
 import { IdGenerator } from '../../../base/common/idGenerator.js';
-import { DisposableStore } from '../../../base/common/lifecycle.js';
+import { DisposableStore, Disposable as CoreDisposable } from '../../../base/common/lifecycle.js';
 import { equals, mixin } from '../../../base/common/objects.js';
 import { StopWatch } from '../../../base/common/stopwatch.js';
 import { regExpLeadsToEndlessLoop } from '../../../base/common/strings.js';
@@ -22,12 +22,11 @@ import { IPosition } from '../../../editor/common/core/position.js';
 import { Range as EditorRange, IRange } from '../../../editor/common/core/range.js';
 import { ISelection, Selection } from '../../../editor/common/core/selection.js';
 import * as languages from '../../../editor/common/languages.js';
-import { IAutoClosingPairConditional } from '../../../editor/common/languages/languageConfiguration.js';
 import { encodeSemanticTokensDto } from '../../../editor/common/services/semanticTokensDto.js';
 import { localize } from '../../../nls.js';
 import { ExtensionIdentifier, IExtensionDescription } from '../../../platform/extensions/common/extensions.js';
 import { ILogService } from '../../../platform/log/common/log.js';
-import { isProposedApiEnabled } from '../../services/extensions/common/extensions.js';
+import { checkProposedApiEnabled, isProposedApiEnabled } from '../../services/extensions/common/extensions.js';
 import { Cache } from './cache.js';
 import * as extHostProtocol from './extHost.protocol.js';
 import { IExtHostApiDeprecationService } from './extHostApiDeprecationService.js';
@@ -37,6 +36,8 @@ import { ExtHostDocuments } from './extHostDocuments.js';
 import { ExtHostTelemetry, IExtHostTelemetry } from './extHostTelemetry.js';
 import * as typeConvert from './extHostTypeConverters.js';
 import { CodeAction, CodeActionKind, CompletionList, DataTransfer, Disposable, DocumentDropOrPasteEditKind, DocumentSymbol, InlineCompletionsDisposeReasonKind, InlineCompletionTriggerKind, InternalDataTransferItem, Location, NewSymbolNameTriggerKind, Range, SemanticTokens, SemanticTokensEdit, SemanticTokensEdits, SnippetString, SymbolInformation, SyntaxTokenType } from './extHostTypes.js';
+import { Emitter } from '../../../base/common/event.js';
+import { IInlineCompletionsUnificationState } from '../../services/inlineCompletions/common/inlineCompletionsUnification.js';
 
 // --- adapter
 
@@ -99,6 +100,51 @@ class DocumentSymbolAdapter {
 			}
 		}
 		return res;
+	}
+}
+
+class StructuralDiffAdapter {
+
+	constructor(
+		private readonly _documents: ExtHostDocuments,
+		private readonly _provider: vscode.StructuralDiffProvider,
+	) { }
+
+	async provideStructuralDiff(originalResource: URI, originalVersion: number, modifiedResource: URI, modifiedVersion: number, context: languages.StructuralDiffContext, token: CancellationToken): Promise<languages.StructuralDiff | undefined> {
+		const originalDocument = this._documents.getDocument(originalResource);
+		const modifiedDocument = this._documents.getDocument(modifiedResource);
+		const isStale = () => originalDocument.isClosed || modifiedDocument.isClosed
+			|| originalDocument.version !== originalVersion || modifiedDocument.version !== modifiedVersion;
+		if (token.isCancellationRequested || isStale()) {
+			throw new CancellationError();
+		}
+
+		const disposables = new DisposableStore();
+		const source = disposables.add(new CancellationTokenSource(token));
+		disposables.add(this._documents.onDidChangeDocument(() => {
+			if (isStale()) {
+				source.cancel();
+			}
+		}));
+		disposables.add(this._documents.onDidRemoveDocument(document => {
+			if (document === originalDocument || document === modifiedDocument) {
+				source.cancel();
+			}
+		}));
+		try {
+			const result = await raceCancellationError(Promise.resolve(this._provider.provideStructuralDiff(
+				originalDocument,
+				modifiedDocument,
+				typeConvert.StructuralDiffContext.to(context),
+				source.token,
+			)), source.token);
+			if (source.token.isCancellationRequested || isStale()) {
+				throw new CancellationError();
+			}
+			return result ? typeConvert.StructuralDiff.from(result) : undefined;
+		} finally {
+			disposables.dispose();
+		}
 	}
 }
 
@@ -192,6 +238,7 @@ class CodeLensAdapter {
 
 function convertToLocationLinks(value: vscode.Location | vscode.Location[] | vscode.LocationLink[] | undefined | null): languages.LocationLink[] {
 	if (Array.isArray(value)) {
+		// eslint-disable-next-line local/code-no-any-casts
 		return (<any>value).map(typeConvert.DefinitionLink.from);
 	} else if (value) {
 		return [typeConvert.DefinitionLink.from(value)];
@@ -662,7 +709,7 @@ class DocumentPasteEditProvider {
 			only: context.only ? new DocumentDropOrPasteEditKind(context.only) : undefined,
 			triggerKind: context.triggerKind,
 		}, token);
-		if (!edits || token.isCancellationRequested) {
+		if (!edits?.length || token.isCancellationRequested) {
 			return [];
 		}
 
@@ -708,6 +755,7 @@ class DocumentFormattingAdapter {
 
 		const document = this._documents.getDocument(resource);
 
+		// eslint-disable-next-line local/code-no-any-casts
 		const value = await this._provider.provideDocumentFormattingEdits(document, <any>options, token);
 		if (Array.isArray(value)) {
 			return value.map(typeConvert.TextEdit.from);
@@ -728,6 +776,7 @@ class RangeFormattingAdapter {
 		const document = this._documents.getDocument(resource);
 		const ran = typeConvert.Range.to(range);
 
+		// eslint-disable-next-line local/code-no-any-casts
 		const value = await this._provider.provideDocumentRangeFormattingEdits(document, ran, <any>options, token);
 		if (Array.isArray(value)) {
 			return value.map(typeConvert.TextEdit.from);
@@ -740,6 +789,7 @@ class RangeFormattingAdapter {
 
 		const document = this._documents.getDocument(resource);
 		const _ranges = <Range[]>ranges.map(typeConvert.Range.to);
+		// eslint-disable-next-line local/code-no-any-casts
 		const value = await this._provider.provideDocumentRangesFormattingEdits(document, _ranges, <any>options, token);
 		if (Array.isArray(value)) {
 			return value.map(typeConvert.TextEdit.from);
@@ -762,6 +812,7 @@ class OnTypeFormattingAdapter {
 		const document = this._documents.getDocument(resource);
 		const pos = typeConvert.Position.to(position);
 
+		// eslint-disable-next-line local/code-no-any-casts
 		const value = await this._provider.provideOnTypeFormattingEdits(document, pos, ch, <any>options, token);
 		if (Array.isArray(value)) {
 			return value.map(typeConvert.TextEdit.from);
@@ -782,7 +833,8 @@ class NavigateTypeAdapter {
 	async provideWorkspaceSymbols(search: string, token: CancellationToken): Promise<extHostProtocol.IWorkspaceSymbolsDto> {
 		const value = await this._provider.provideWorkspaceSymbols(search, token);
 
-		if (!isNonEmptyArray(value)) {
+		// Canceled requests cannot release their cache entries, so discard late provider results before caching them.
+		if (!isNonEmptyArray(value) || token.isCancellationRequested) {
 			return { symbols: [] };
 		}
 
@@ -1001,7 +1053,7 @@ class DocumentSemanticTokensAdapter {
 		if (previousResult) {
 			this._previousResults.delete(previousResultId);
 		}
-		if (!value) {
+		if (!value || token.isCancellationRequested) {
 			return null;
 		}
 		value = DocumentSemanticTokensAdapter._fixProvidedSemanticTokens(value);
@@ -1356,10 +1408,56 @@ class InlineCompletionAdapter {
 			);
 	}
 
+	public get supportsSetModelId(): boolean {
+		return isProposedApiEnabled(this._extension, 'inlineCompletionsAdditions')
+			&& typeof this._provider.setCurrentModelId === 'function';
+	}
+
+	public get supportsSetProviderOption(): boolean {
+		return isProposedApiEnabled(this._extension, 'inlineCompletionsAdditions')
+			&& typeof this._provider.setProviderOptionValue === 'function';
+	}
+
 	private readonly languageTriggerKindToVSCodeTriggerKind: Record<languages.InlineCompletionTriggerKind, InlineCompletionTriggerKind> = {
 		[languages.InlineCompletionTriggerKind.Automatic]: InlineCompletionTriggerKind.Automatic,
 		[languages.InlineCompletionTriggerKind.Explicit]: InlineCompletionTriggerKind.Invoke,
 	};
+
+	public get modelInfo(): extHostProtocol.IInlineCompletionModelInfoDto | undefined {
+		if (!this._isAdditionsProposedApiEnabled) {
+			return undefined;
+		}
+		return this._provider.modelInfo ? {
+			models: this._provider.modelInfo.models,
+			currentModelId: this._provider.modelInfo.currentModelId
+		} : undefined;
+	}
+
+	setCurrentModelId(modelId: string): void {
+		if (!this._isAdditionsProposedApiEnabled) {
+			return;
+		}
+		this._provider.setCurrentModelId?.(modelId);
+	}
+
+	public get providerOptions(): readonly extHostProtocol.IInlineCompletionProviderOptionDto[] | undefined {
+		if (!this._isAdditionsProposedApiEnabled) {
+			return undefined;
+		}
+		return this._provider.providerOptions?.map(o => ({
+			id: o.id,
+			label: o.label,
+			values: o.values.map(v => ({ id: v.id, label: v.label })),
+			currentValueId: o.currentValueId,
+		}));
+	}
+
+	setProviderOption(optionId: string, valueId: string): void {
+		if (!this._isAdditionsProposedApiEnabled) {
+			return;
+		}
+		this._provider.setProviderOptionValue?.(optionId, valueId);
+	}
 
 	async provideInlineCompletions(resource: URI, position: IPosition, context: languages.InlineCompletionContext, token: CancellationToken): Promise<extHostProtocol.IdentifiableInlineCompletions | undefined> {
 		const doc = this._documents.getDocument(resource);
@@ -1375,6 +1473,9 @@ class InlineCompletionAdapter {
 					: undefined,
 			triggerKind: this.languageTriggerKindToVSCodeTriggerKind[context.triggerKind],
 			requestUuid: context.requestUuid,
+			requestIssuedDateTime: context.requestIssuedDateTime,
+			earliestShownDateTime: context.earliestShownDateTime,
+			changeHint: context.changeHint,
 		}, token);
 
 		if (!result) {
@@ -1395,8 +1496,9 @@ class InlineCompletionAdapter {
 			list,
 		});
 
-		return {
+		const items = {
 			pid,
+			languageId: doc.languageId,
 			items: resultItems.map<extHostProtocol.IdentifiableInlineCompletion>((item, idx) => {
 				let command: languages.Command | undefined = undefined;
 				if (item.command) {
@@ -1416,24 +1518,30 @@ class InlineCompletionAdapter {
 
 				const insertText = item.insertText;
 				return ({
-					insertText: typeof insertText === 'string' ? insertText : { snippet: insertText.value },
-					filterText: item.filterText,
+					insertText: insertText === undefined ? undefined : (typeof insertText === 'string' ? insertText : { snippet: insertText.value }),
 					range: item.range ? typeConvert.Range.from(item.range) : undefined,
 					showRange: (this._isAdditionsProposedApiEnabled && item.showRange) ? typeConvert.Range.from(item.showRange) : undefined,
 					command,
-					action,
+					gutterMenuLinkAction: action,
+					pid: pid,
 					idx: idx,
 					completeBracketPairs: this._isAdditionsProposedApiEnabled ? item.completeBracketPairs : false,
 					isInlineEdit: this._isAdditionsProposedApiEnabled ? item.isInlineEdit : false,
 					showInlineEditMenu: this._isAdditionsProposedApiEnabled ? item.showInlineEditMenu : false,
-					displayLocation: (item.displayLocation && this._isAdditionsProposedApiEnabled) ? {
+					hint: (item.displayLocation && this._isAdditionsProposedApiEnabled) ? {
 						range: typeConvert.Range.from(item.displayLocation.range),
-						label: item.displayLocation.label,
+						content: item.displayLocation.label,
+						style: item.displayLocation.kind ? typeConvert.InlineCompletionHintStyle.from(item.displayLocation.kind) : languages.InlineCompletionHintStyle.Code,
 					} : undefined,
 					warning: (item.warning && this._isAdditionsProposedApiEnabled) ? {
 						message: typeConvert.MarkdownString.from(item.warning.message),
 						icon: item.warning.icon ? typeConvert.IconPath.fromThemeIcon(item.warning.icon) : undefined,
 					} : undefined,
+					correlationId: this._isAdditionsProposedApiEnabled ? item.correlationId : undefined,
+					suggestionId: undefined,
+					uri: (this._isAdditionsProposedApiEnabled && item.uri) ? item.uri : undefined,
+					supportsRename: this._isAdditionsProposedApiEnabled ? item.supportsRename : false,
+					jumpToPosition: (this._isAdditionsProposedApiEnabled && item.jumpToPosition) ? typeConvert.Position.from(item.jumpToPosition) : undefined,
 				});
 			}),
 			commands: commands.map(c => {
@@ -1444,7 +1552,8 @@ class InlineCompletionAdapter {
 			}),
 			suppressSuggestions: false,
 			enableForwardStability,
-		};
+		} satisfies extHostProtocol.IdentifiableInlineCompletions;
+		return items;
 	}
 
 	disposeCompletions(pid: number, reason: languages.InlineCompletionsDisposeReason) {
@@ -1549,7 +1658,7 @@ class SignatureHelpAdapter {
 		const vscodeContext = this.reviveContext(context);
 
 		const value = await this._provider.provideSignatureHelp(doc, pos, token, vscodeContext);
-		if (value) {
+		if (value && !token.isCancellationRequested) {
 			const id = this._cache.add([value]);
 			return { ...typeConvert.SignatureHelp.from(value), id };
 		}
@@ -1881,7 +1990,7 @@ class CallHierarchyAdapter {
 		const pos = typeConvert.Position.to(position);
 
 		const items = await this._provider.prepareCallHierarchy(doc, pos, token);
-		if (!items) {
+		if (!items || token.isCancellationRequested) {
 			return undefined;
 		}
 
@@ -1961,7 +2070,7 @@ class TypeHierarchyAdapter {
 		const pos = typeConvert.Position.to(position);
 
 		const items = await this._provider.prepareTypeHierarchy(doc, pos, token);
-		if (!items) {
+		if (!items || token.isCancellationRequested) {
 			return undefined;
 		}
 
@@ -2045,6 +2154,9 @@ class DocumentDropEditAdapter {
 		}
 
 		const editsArray = asArray(edits);
+		if (editsArray.length === 0) {
+			return undefined;
+		}
 		const cacheId = this._cache.add(editsArray);
 
 		return editsArray.map((edit, i): extHostProtocol.IDocumentDropEditDto => ({
@@ -2074,7 +2186,7 @@ class DocumentDropEditAdapter {
 	}
 }
 
-type Adapter = DocumentSymbolAdapter | CodeLensAdapter | DefinitionAdapter | HoverAdapter
+type Adapter = DocumentSymbolAdapter | StructuralDiffAdapter | CodeLensAdapter | DefinitionAdapter | HoverAdapter
 	| DocumentHighlightAdapter | MultiDocumentHighlightAdapter | ReferenceAdapter | CodeActionAdapter
 	| DocumentPasteEditProvider | DocumentFormattingAdapter | RangeFormattingAdapter
 	| OnTypeFormattingAdapter | NavigateTypeAdapter | RenameAdapter
@@ -2093,12 +2205,20 @@ class AdapterData {
 	) { }
 }
 
-export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageFeaturesShape {
+export class ExtHostLanguageFeatures extends CoreDisposable implements extHostProtocol.ExtHostLanguageFeaturesShape {
 
 	private static _handlePool: number = 0;
 
 	private readonly _proxy: extHostProtocol.MainThreadLanguageFeaturesShape;
 	private readonly _adapter = new Map<number, AdapterData>();
+
+	private _inlineCompletionsUnificationState: vscode.InlineCompletionsUnificationState;
+	public get inlineCompletionsUnificationState(): vscode.InlineCompletionsUnificationState {
+		return this._inlineCompletionsUnificationState;
+	}
+
+	private readonly _onDidChangeInlineCompletionsUnificationState = this._register(new Emitter<void>());
+	readonly onDidChangeInlineCompletionsUnificationState = this._onDidChangeInlineCompletionsUnificationState.event;
 
 	constructor(
 		mainContext: extHostProtocol.IMainContext,
@@ -2110,9 +2230,15 @@ export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageF
 		private readonly _apiDeprecation: IExtHostApiDeprecationService,
 		private readonly _extensionTelemetry: IExtHostTelemetry
 	) {
+		super();
 		this._proxy = mainContext.getProxy(extHostProtocol.MainContext.MainThreadLanguageFeatures);
+		this._inlineCompletionsUnificationState = {
+			codeUnification: false,
+			modelUnification: false,
+			extensionUnification: false,
+			expAssignments: []
+		};
 	}
-
 
 	private _transformDocumentSelector(selector: vscode.DocumentSelector, extension: IExtensionDescription): Array<extHostProtocol.IDocumentFilterDto> {
 		return typeConvert.DocumentSelector.from(selector, this._uriTransformer, extension);
@@ -2194,6 +2320,19 @@ export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageF
 
 	$provideDocumentSymbols(handle: number, resource: UriComponents, token: CancellationToken): Promise<languages.DocumentSymbol[] | undefined> {
 		return this._withAdapter(handle, DocumentSymbolAdapter, adapter => adapter.provideDocumentSymbols(URI.revive(resource), token), undefined, token);
+	}
+
+	// --- structural diff
+
+	registerStructuralDiffProvider(extension: IExtensionDescription, selector: vscode.DocumentSelector, provider: vscode.StructuralDiffProvider): vscode.Disposable {
+		checkProposedApiEnabled(extension, 'structuralDiff');
+		const handle = this._addNewAdapter(new StructuralDiffAdapter(this._documents, provider), extension);
+		this._proxy.$registerStructuralDiffProvider(handle, this._transformDocumentSelector(selector, extension));
+		return this._createDisposable(handle);
+	}
+
+	$provideStructuralDiff(handle: number, originalResource: UriComponents, originalVersion: number, modifiedResource: UriComponents, modifiedVersion: number, context: languages.StructuralDiffContext, token: CancellationToken): Promise<languages.StructuralDiff | undefined> {
+		return this._withAdapter(handle, StructuralDiffAdapter, adapter => adapter.provideStructuralDiff(URI.revive(originalResource), originalVersion, URI.revive(modifiedResource), modifiedVersion, context, token), undefined, token);
 	}
 
 	// --- code lens
@@ -2520,8 +2659,16 @@ export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageF
 
 	registerDocumentRangeSemanticTokensProvider(extension: IExtensionDescription, selector: vscode.DocumentSelector, provider: vscode.DocumentRangeSemanticTokensProvider, legend: vscode.SemanticTokensLegend): vscode.Disposable {
 		const handle = this._addNewAdapter(new DocumentRangeSemanticTokensAdapter(this._documents, provider), extension);
-		this._proxy.$registerDocumentRangeSemanticTokensProvider(handle, this._transformDocumentSelector(selector, extension), legend);
-		return this._createDisposable(handle);
+		const eventHandle = (typeof provider.onDidChangeSemanticTokens === 'function' ? this._nextHandle() : undefined);
+		this._proxy.$registerDocumentRangeSemanticTokensProvider(handle, this._transformDocumentSelector(selector, extension), legend, eventHandle);
+		let result = this._createDisposable(handle);
+
+		if (eventHandle) {
+			const subscription = provider.onDidChangeSemanticTokens!(_ => this._proxy.$emitDocumentRangeSemanticTokensEvent(eventHandle));
+			result = Disposable.from(result, subscription);
+		}
+
+		return result;
 	}
 
 	$provideDocumentRangeSemanticTokens(handle: number, resource: UriComponents, range: IRange, token: CancellationToken): Promise<VSBuffer | null> {
@@ -2553,16 +2700,27 @@ export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageF
 	// --- ghost text
 
 	registerInlineCompletionsProvider(extension: IExtensionDescription, selector: vscode.DocumentSelector, provider: vscode.InlineCompletionItemProvider, metadata: vscode.InlineCompletionItemProviderMetadata | undefined): vscode.Disposable {
-		const eventHandle = typeof provider.onDidChange === 'function' && isProposedApiEnabled(extension, 'inlineCompletionsAdditions') ? this._nextHandle() : undefined;
 		const adapter = new InlineCompletionAdapter(extension, this._documents, provider, this._commands.converter);
 		const handle = this._addNewAdapter(adapter, extension);
 		let result = this._createDisposable(handle);
 
-		if (eventHandle !== undefined) {
-			const subscription = provider.onDidChange!(_ => this._proxy.$emitInlineCompletionsChange(eventHandle));
+		const supportsOnDidChange = isProposedApiEnabled(extension, 'inlineCompletionsAdditions') && typeof provider.onDidChange === 'function';
+		if (supportsOnDidChange) {
+			const subscription = provider.onDidChange!(e => this._proxy.$emitInlineCompletionsChange(handle, e ? { data: e.data } : undefined));
 			result = Disposable.from(result, subscription);
 		}
 
+		const supportsOnDidChangeModelInfo = isProposedApiEnabled(extension, 'inlineCompletionsAdditions') && typeof provider.onDidChangeModelInfo === 'function';
+		if (supportsOnDidChangeModelInfo) {
+			const subscription = provider.onDidChangeModelInfo!(_ => this._proxy.$emitInlineCompletionModelInfoChange(handle, adapter.modelInfo));
+			result = Disposable.from(result, subscription);
+		}
+
+		const supportsOnDidChangeProviderOptions = isProposedApiEnabled(extension, 'inlineCompletionsAdditions') && typeof provider.onDidChangeProviderOptions === 'function';
+		if (supportsOnDidChangeProviderOptions) {
+			const subscription = provider.onDidChangeProviderOptions!(_ => this._proxy.$emitInlineCompletionProviderOptionsChange(handle, adapter.providerOptions));
+			result = Disposable.from(result, subscription);
+		}
 		this._proxy.$registerInlineCompletionsSupport(
 			handle,
 			this._transformDocumentSelector(selector, extension),
@@ -2573,7 +2731,14 @@ export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageF
 			metadata?.yieldTo?.map(extId => ExtensionIdentifier.toKey(extId)) || [],
 			metadata?.displayName,
 			metadata?.debounceDelayMs,
-			eventHandle,
+			metadata?.excludes?.map(extId => ExtensionIdentifier.toKey(extId)) || [],
+			supportsOnDidChange,
+			adapter.supportsSetModelId,
+			adapter.modelInfo,
+			supportsOnDidChangeModelInfo,
+			adapter.supportsSetProviderOption,
+			adapter.providerOptions,
+			supportsOnDidChangeProviderOptions,
 		);
 		return result;
 	}
@@ -2608,6 +2773,23 @@ export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageF
 
 	$freeInlineCompletionsList(handle: number, pid: number, reason: languages.InlineCompletionsDisposeReason): void {
 		this._withAdapter(handle, InlineCompletionAdapter, async adapter => { adapter.disposeCompletions(pid, reason); }, undefined, undefined);
+	}
+
+	$acceptInlineCompletionsUnificationState(state: IInlineCompletionsUnificationState): void {
+		this._inlineCompletionsUnificationState = state;
+		this._onDidChangeInlineCompletionsUnificationState.fire();
+	}
+
+	$handleInlineCompletionSetCurrentModelId(handle: number, modelId: string): void {
+		this._withAdapter(handle, InlineCompletionAdapter, async adapter => {
+			adapter.setCurrentModelId(modelId);
+		}, undefined, undefined);
+	}
+
+	$handleInlineCompletionSetProviderOption(handle: number, optionId: string, valueId: string): void {
+		this._withAdapter(handle, InlineCompletionAdapter, async adapter => {
+			adapter.setProviderOption(optionId, valueId);
+		}, undefined, undefined);
 	}
 
 	// --- parameter hints
@@ -2870,19 +3052,24 @@ export class ExtHostLanguageFeatures implements extHostProtocol.ExtHostLanguageF
 		return onEnterRules.map(ExtHostLanguageFeatures._serializeOnEnterRule);
 	}
 
-	private static _serializeAutoClosingPair(autoClosingPair: vscode.AutoClosingPair): IAutoClosingPairConditional {
+	private static _serializeAutoClosingPair(autoClosingPair: vscode.AutoClosingPair): extHostProtocol.IAutoClosingPairDto {
 		return {
 			open: autoClosingPair.open,
 			close: autoClosingPair.close,
 			notIn: autoClosingPair.notIn ? autoClosingPair.notIn.map(v => SyntaxTokenType.toString(v)) : undefined,
+			beforeText: autoClosingPair.beforeText ? ExtHostLanguageFeatures._serializeRegExp(autoClosingPair.beforeText) : undefined,
 		};
 	}
 
-	private static _serializeAutoClosingPairs(autoClosingPairs: vscode.AutoClosingPair[]): IAutoClosingPairConditional[] {
+	private static _serializeAutoClosingPairs(autoClosingPairs: vscode.AutoClosingPair[]): extHostProtocol.IAutoClosingPairDto[] {
 		return autoClosingPairs.map(ExtHostLanguageFeatures._serializeAutoClosingPair);
 	}
 
 	setLanguageConfiguration(extension: IExtensionDescription, languageId: string, configuration: vscode.LanguageConfiguration): vscode.Disposable {
+		if (configuration.autoClosingPairs?.some(pair => pair.beforeText !== undefined)) {
+			checkProposedApiEnabled(extension, 'autoClosingPairBeforeText');
+		}
+
 		const { wordPattern } = configuration;
 
 		// check for a valid word pattern

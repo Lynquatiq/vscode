@@ -27,7 +27,7 @@ function toChange(element: IElement): Change {
 	const type = element.attributes['data-tooltip'] || '';
 
 	const actionElementList = findElements(element, e => /\baction-label\b/.test(e.className));
-	const actions = actionElementList.map(e => e.attributes['title']);
+	const actions = actionElementList.map(e => e.attributes.title);
 
 	return {
 		name: name.textContent || '',
@@ -44,7 +44,7 @@ export class SCM extends Viewlet {
 	}
 
 	async openSCMViewlet(): Promise<any> {
-		await this.code.sendKeybinding('ctrl+shift+g', async () => { await this.code.waitForElement(this._editContextSelector()); });
+		await this.code.dispatchKeybinding('ctrl+shift+g', async () => { await this.code.waitForElement(this._editContextSelector()); });
 	}
 
 	async waitForChange(name: string, type?: string): Promise<void> {
